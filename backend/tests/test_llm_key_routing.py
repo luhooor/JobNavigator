@@ -334,8 +334,9 @@ async def test_ollama_dispatch_uses_the_setting(test_db, monkeypatch):
 def test_local_urls_are_one_owner_only_section_shown_in_models():
     sec = S.SETTING_SECTIONS["llm_local"]
     assert (sec["scope"], sec["ui"]) == ("owner_only", ["models"])
-    assert set(sec["keys"]) == {"lmstudio_base_url", "ollama_base_url"}
+    assert set(sec["keys"]) == {"lmstudio_base_url", "ollama_base_url", "custom_base_url"}
     assert S.section_of("lmstudio_base_url") == S.section_of("ollama_base_url") == "llm_local"
+    assert S.section_of("custom_base_url") == "llm_local"
 
 
 def test_owner_patches_local_urls_and_bad_ones_are_400(client, test_db):
@@ -609,14 +610,17 @@ def test_owner_sees_the_address_in_use(client, test_db, local_env):
     set_setting(test_db, "ollama_base_url", "http://box:11434/")
     body = client.get("/api/settings").json()
     assert body["_effective"] == {"lmstudio_base_url": "http://lm-user:lm-pw@lm-host:1234/v1",
-                                  "ollama_base_url": "http://box:11434"}
+                                  "ollama_base_url": "http://box:11434",
+                                  # no default and no env: the Custom address stays empty
+                                  "custom_base_url": ""}
     assert body["lmstudio_base_url"] == ""
 
 
 def test_owner_sees_the_default_address_with_no_env(client, test_db):
     body = client.get("/api/settings").json()
     assert body["_effective"] == {"lmstudio_base_url": "http://localhost:1234/v1",
-                                  "ollama_base_url": "http://localhost:11434"}
+                                  "ollama_base_url": "http://localhost:11434",
+                                  "custom_base_url": ""}
 
 
 def test_member_never_gets_the_address_in_use(client, test_db, member, local_env):

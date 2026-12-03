@@ -32,7 +32,7 @@ REASONING_EFFORTS = {
 # by default (Sonnet 5, Opus 5.5, GPT-6 Sol). A cap sized for the answer alone can then go entirely to
 # reasoning and return no text, so these calls get this much more room. Tokens are billed as used.
 REASONING_HEADROOM = 16000
-_CAPPED_PROVIDERS = ("claude_api", "openai", "openrouter", "opencode_go")
+_CAPPED_PROVIDERS = ("claude_api", "openai", "openrouter", "opencode_go", "custom")
 
 
 def _get_setting(db, key, default=""):
@@ -235,13 +235,17 @@ async def call_autofill_llm_stream(prompt: str, system: str, max_tokens: int = 4
         api_key = _openrouter_key(api_key)
     elif provider == "claude_api":
         api_key = _anthropic_key(api_key)
+    elif provider == "custom":
+        api_key = _custom_key(api_key)
     if provider == "claude_api":
         async for c in _stream_claude(prompt, system, model, api_key, cap, cached_prefix, effort):
             yield c
         return
     combined = f"{cached_prefix}\n\n{prompt}" if cached_prefix else prompt
-    if provider in ("openai", "openrouter", "opencode_go"):
+    if provider in ("openai", "openrouter", "opencode_go", "custom"):
         base = {"openrouter": OPENROUTER_BASE_URL, "opencode_go": OPENCODE_GO_BASE_URL}.get(provider)
+        if provider == "custom":
+            base = _custom_base_url()
         async for c in _stream_openai(combined, system, model, api_key, cap, base, effort, feature="autofill"):
             yield c
         return
@@ -362,7 +366,9 @@ def _output_cap(provider: str, max_tokens: int, effort: str) -> int:
     sent max_completion_tokens=16,600 and refuse every call. "none" never reasons.
     opencode_go also reasons by default and its picker has no effort to lower, so it always
     gets the room too. Without it a scoring call (600 tokens) spends the whole cap on
-    reasoning and returns no text; the Go models accept the larger cap (probed, #25)."""
+    reasoning and returns no text; the Go models accept the larger cap (probed, #25).
+    The Custom endpoint gets the room for the same reason: a gateway may serve a model that
+    reasons by default, and its provider has no effort picker to lower."""
     if effort == "none":
         return max_tokens
     if provider == "ollama":
@@ -370,7 +376,7 @@ def _output_cap(provider: str, max_tokens: int, effort: str) -> int:
         return max_tokens + REASONING_HEADROOM if effort else max_tokens
     if provider not in _CAPPED_PROVIDERS:
         return max_tokens
-    if provider == "opencode_go":
+    if provider in ("opencode_go", "custom"):
         return max_tokens + REASONING_HEADROOM
     if provider != "claude_api" and not effort:
         return max_tokens
@@ -391,8 +397,9 @@ async def _stream_openai(prompt, system, model, api_key, max_tokens, base_url=No
 
 
 _KEYED_PROVIDERS = {"claude_api": "Claude API", "openai": "OpenAI", "openrouter": "OpenRouter",
-                    "opencode_go": "OpenCode Go"}
+                    "opencode_go": "OpenCode Go", "custom": "the Custom endpoint"}
 OPENCODE_GO_KEY_ENV = "OPENCODE_API_KEY"
+CUSTOM_KEY_ENV = "CUSTOM_API_KEY"
 OPENAI_KEY_ENV = "OPENAI_API_KEY"
 ANTHROPIC_KEY_ENV = "ANTHROPIC_API_KEY"
 OPENROUTER_KEY_ENV = "OPENROUTER_API_KEY"
@@ -444,6 +451,17 @@ def _openrouter_key(api_key: str) -> str:
     if not key:
         raise NonRetryableLLMError(
             "No API key for OpenRouter — set it in Settings › Models (or OPENROUTER_API_KEY in .env)")
+    return key
+
+
+def _custom_key(api_key: str) -> str:
+    """The Custom endpoint's key: the resolved setting, else CUSTOM_API_KEY for the owner and
+    members on 'inherit'. A gateway that wants no key at all is not the supported shape — an empty
+    key is a config error here, rather than an empty bearer retried four times as a 401 (L-02)."""
+    key = api_key or _env_key(CUSTOM_KEY_ENV)
+    if not key:
+        raise NonRetryableLLMError(
+            "No API key for the Custom endpoint — set it in Settings › Models (or CUSTOM_API_KEY in .env)")
     return key
 
 
@@ -512,6 +530,13 @@ async def _dispatch(provider: str, model: str, api_key: str,
         return await _call_openai(combined, system, model, api_key or "lm-studio", max_tokens,
                                   base_url=base,
                                   extra_body={"reasoning_effort": "none"})
+    elif provider == "custom":
+        # Any gateway that speaks the OpenAI chat-completions API: the address is the owner's
+        # `custom_base_url` setting, else CUSTOM_BASE_URL, and the key is the account's own.
+        # No reasoning_effort is sent (unlike LM Studio's hardcoded "none"): a foreign endpoint
+        # may reject fields it does not know.
+        return await _call_openai(combined, system, model, _custom_key(api_key), max_tokens,
+                                  base_url=_custom_base_url(), effort=effort)
     elif provider == "ollama":
         return await _call_ollama(combined, system, model, max_tokens, effort=effort)
     else:
@@ -597,6 +622,9 @@ def _own_login_account():
 LOCAL_LLM_URLS = {
     "lmstudio": ("lmstudio_base_url", "LMSTUDIO_BASE_URL", "http://localhost:1234/v1"),
     "ollama": ("ollama_base_url", "OLLAMA_BASE_URL", "http://localhost:11434"),
+    # Any OpenAI-compatible gateway (the Custom provider): no default, since there is no
+    # sensible address to guess — an empty value is reported to the user at dispatch.
+    "custom": ("custom_base_url", "CUSTOM_BASE_URL", ""),
 }
 
 
@@ -618,6 +646,17 @@ def local_base_url_fallback(provider: str) -> str:
     """The address an empty LM Studio / Ollama setting uses: the env var, else the default."""
     _key, env_name, default = LOCAL_LLM_URLS[provider]
     return (os.getenv(env_name, "").strip() or default).rstrip("/")
+
+
+def _custom_base_url() -> str:
+    """The Custom endpoint's address (no trailing slash). Empty means neither the setting nor
+    CUSTOM_BASE_URL is set, which is named as a config error instead of a request to ""."""
+    base = local_base_url("custom")
+    if not base:
+        raise NonRetryableLLMError(
+            "No address for the Custom endpoint — set the address in Settings › Models "
+            "(or CUSTOM_BASE_URL in .env)")
+    return base
 
 
 def _claude_code_token() -> str:

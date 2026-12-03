@@ -56,15 +56,16 @@ const PROVIDERS = [
   ['ollama', 'Ollama (Local)'],
   ['lmstudio', 'LM Studio (Local)'],
   ['openrouter', 'OpenRouter'],
+  ['custom', 'Custom (OpenAI-compatible)'],
 ]
 const PROVIDER_LABEL = Object.fromEntries(PROVIDERS)
 // providers whose catalog /api/llm/models can search live
-const SEARCHABLE = ['openrouter', 'openai', 'claude_api', 'claude_code', 'opencode_go']
+const SEARCHABLE = ['openrouter', 'openai', 'claude_api', 'claude_code', 'opencode_go', 'custom']
 // providers that need no key
 const KEYLESS = ['claude_code', 'codex_cli', 'antigravity_cli', 'ollama', 'lmstudio', '']
 // One API key per provider (backend accounts/settings.py PROVIDER_KEY_SETTINGS): every slot on a
 // provider shows and saves the same key, so switching a slot's provider back keeps its key.
-const PROVIDER_KEY = { claude_api: 'anthropic_api_key', openai: 'openai_api_key', openrouter: 'openrouter_api_key', opencode_go: 'opencode_api_key' }
+const PROVIDER_KEY = { claude_api: 'anthropic_api_key', openai: 'openai_api_key', openrouter: 'openrouter_api_key', opencode_go: 'opencode_api_key', custom: 'custom_api_key' }
 const keyHelp = (prov, member) => `Saved for ${PROVIDER_LABEL[prov] || prov}: every model slot on it uses this key.`
   + (member || !PROVIDER_KEY[prov] ? '' : ` Empty uses ${PROVIDER_KEY[prov].toUpperCase()} from .env.`)
 // Provider settings whose value 'claude_code' makes the Claude Code token row relevant.
@@ -571,6 +572,9 @@ export default function Settings() {
         B('Ollama address', 'Empty uses OLLAMA_BASE_URL from .env.', 'ollama_base_url', {
           info: 'With neither set: http://localhost:11434. The app runs in Docker, so Ollama on this computer is http://host.docker.internal:11434.' + usedLine('ollama'),
           mono: true, w: '340px', placeholder: effective.ollama_base_url, hide: () => member || (!multi && !usedBy('ollama').length) }),
+        B('Custom endpoint address', 'Any OpenAI-compatible API, ending in /v1.', 'custom_base_url', {
+          info: 'For a gateway that speaks the OpenAI chat-completions API (a hosted router, a proxy, a self-hosted server). Paste the address up to /v1, e.g. https://api.example.com/v1. Empty uses CUSTOM_BASE_URL from .env; the API key is set per account above, as Custom.' + usedLine('custom'),
+          mono: true, w: '340px', placeholder: effective.custom_base_url || 'https://…/v1', hide: () => member || (!multi && !usedBy('custom').length) }),
         LLM('Scoring', 'Model that scores new jobs against your résumés.', 'scoring_llm'),
         LLM('Scoring fallback', 'Retries scoring once on error or rate limit — scoring only.', 'llm_fallback',
           { info: 'Used only when the scoring call fails or is rate-limited. One retry, then the job stays unscored until the next run. Choose a cheap model from a different provider than the primary.' }),

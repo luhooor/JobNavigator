@@ -45,7 +45,8 @@ _LLM_FEATURES = ("", "llm_fallback_", "scoring_", "cv_tailor_", "cover_letter_",
 # One API key per provider (3.1): every model slot on a provider uses its key, so switching a
 # slot's provider back and forth never loses or mis-sends a key. Setting = env var in lower case.
 PROVIDER_KEY_SETTINGS = {"claude_api": "anthropic_api_key", "openai": "openai_api_key",
-                         "openrouter": "openrouter_api_key", "opencode_go": "opencode_api_key"}
+                         "openrouter": "openrouter_api_key", "opencode_go": "opencode_api_key",
+                         "custom": "custom_api_key"}
 # The per-slot keys they replace: migrated once (seed.migrate_llm_provider_keys), then neither
 # served nor writable nor read; the rows stay one release for a downgrade.
 LEGACY_LLM_KEY_SETTINGS = ("llm_api_key", "llm_fallback_api_key", "scoring_llm_api_key",
@@ -70,7 +71,7 @@ _SECTIONS = [
     ("models", "Models", POLICY, INHERIT, ["models"], _llm_keys() + ["llm_models_list", "claude_code_oauth_token"]),
     # The host's local model servers: one address per install, so a member cannot point the
     # backend at an arbitrary internal URL. Shown in Settings › Models.
-    ("llm_local", "Local model servers", OWNER_ONLY, INHERIT, ["models"], ["lmstudio_base_url", "ollama_base_url"]),
+    ("llm_local", "Local model servers", OWNER_ONLY, INHERIT, ["models"], ["lmstudio_base_url", "ollama_base_url", "custom_base_url"]),
     ("scoring", "Scoring behavior", POLICY, INHERIT, ["scoring"], [
         "scoring_default_depth", "on_save_action", "prompt_caching_enabled",
         "scoring_rubric", "scoring_output_light", "scoring_output_full"]),

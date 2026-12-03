@@ -60,7 +60,7 @@ DEFAULT_SETTINGS = {
     "scoring_rubric": ("Score each resume using these criteria (each 0-20, sum to 0-100):\n1. SKILLS MATCH (weight: 20): How many required technical skills/tools does the candidate have?\n2. EXPERIENCE LEVEL (weight: 20): Does seniority/years match? (entry-level resume for senior role = low)\n3. DOMAIN FIT (weight: 20): Has the candidate worked in the same industry/domain?\n4. ROLE ALIGNMENT (weight: 20): Does the candidate's career trajectory match this role type?\n5. REQUIREMENTS MET (weight: 20): Does the candidate meet stated requirements (education, certs, clearance)?\n\nUse the FULL 0-100 range. 90+ = perfect match. 50-70 = decent with gaps. Below 30 = poor match.\nAvoid clustering scores — differentiate meaningfully between resumes and jobs.", "Editable resume scoring rubric"),
     "scoring_output_light": ('Return ONLY this JSON:\n{\n  "scores": {CV_NAMES_HERE: 0-100},\n  "best_cv": "CV_NAME"\n}', "Light scoring output schema"),
     "scoring_output_full": ('Return ONLY this JSON:\n{\n  "scores": {CV_NAMES_HERE: 0-100},\n  "best_cv": "CV_NAME",\n  "breakdown": {"skills": 0-20, "experience": 0-20, "domain": 0-20, "role": 0-20, "requirements": 0-20},\n  "summary": "2-3 sentence assessment of candidate-job fit",\n  "requirement_mapping": [\n    {"requirement": "JD requirement text", "cv_match": "matching CV line or null", "matched": true/false, "severity": "required or preferred"}\n  ],\n  "keyword_coverage_pct": 0-100,\n  "matched_keywords": ["keyword1", "keyword2"],\n  "missing_keywords": ["keyword3", "keyword4"],\n  "hard_blockers": ["blocker if any"],\n  "ats_tip": "one actionable ATS optimization suggestion"\n}', "Full scoring output schema with keyword analysis"),
-    "llm_provider": ("claude_api", "LLM provider: claude_api, claude_code, codex_cli, antigravity_cli, opencode_go, openai, ollama, lmstudio, openrouter"),
+    "llm_provider": ("claude_api", "LLM provider: claude_api, claude_code, codex_cli, antigravity_cli, opencode_go, openai, ollama, lmstudio, openrouter, custom"),
     "llm_model": ("claude-sonnet-5", "LLM model name"),
     "llm_effort": ("", "Reasoning effort for the Primary model (empty = the model's default; values depend on the provider)"),
     # One key per provider (3.1): every model slot on that provider uses it. Empty = the env var of
@@ -69,12 +69,14 @@ DEFAULT_SETTINGS = {
     "openai_api_key": ("", "OpenAI API key, used by every model slot on OpenAI (empty = OPENAI_API_KEY from .env)"),
     "openrouter_api_key": ("", "OpenRouter API key, used by every model slot on OpenRouter (empty = OPENROUTER_API_KEY from .env)"),
     "opencode_api_key": ("", "OpenCode Go API key, used by every model slot on OpenCode Go (empty = OPENCODE_API_KEY from .env)"),
+    "custom_api_key": ("", "Custom endpoint API key, used by every model slot on the Custom provider (empty = CUSTOM_API_KEY from .env)"),
     "claude_code_oauth_token": ("", "Claude Code subscription token from `claude setup-token` (empty = CLAUDE_CODE_OAUTH_TOKEN from .env; a member with its own Models section can set its own)"),
     # Owner-only (section llm_local): the host's local model servers. Seeded empty, so the address
     # is read at call time from LMSTUDIO_BASE_URL / OLLAMA_BASE_URL, else the built-in default (L-03:
     # a seeded env value froze .env at first boot, and /settings/defaults served it to members).
     "lmstudio_base_url": ("", "LM Studio server address (OpenAI-compatible, ends in /v1). Empty = LMSTUDIO_BASE_URL from .env, else http://localhost:1234/v1. From Docker use http://host.docker.internal:1234/v1"),
     "ollama_base_url": ("", "Ollama server address. Empty = OLLAMA_BASE_URL from .env, else http://localhost:11434. From Docker use http://host.docker.internal:11434"),
+    "custom_base_url": ("", "Custom endpoint address: any OpenAI-compatible API, ending in /v1 (e.g. https://api.example.com/v1). Empty = CUSTOM_BASE_URL from .env"),
     "llm_fallback_provider": ("", "Fallback LLM provider (empty = no fallback)"),
     "llm_fallback_model": ("", "Fallback model name"),
     "llm_fallback_effort": ("", "Reasoning effort for the fallback model (empty = the model's default; values depend on the provider)"),
@@ -444,7 +446,7 @@ INT_SETTING_KEYS = _int_setting_keys()
 
 # Providers the LLM dispatcher knows how to call. "" means "inherit the primary
 # llm_provider", which every per-feature prefix does.
-_LLM_PROVIDERS = {"", "claude_api", "claude_code", "codex_cli", "antigravity_cli", "opencode_go", "openai", "ollama", "lmstudio", "openrouter"}
+_LLM_PROVIDERS = {"", "claude_api", "claude_code", "codex_cli", "antigravity_cli", "opencode_go", "openai", "ollama", "lmstudio", "openrouter", "custom"}
 
 # Depth words. `tailor_auto_quick_score` also honours legacy boolean spellings
 # (see routes_resumes._resolve_chain_score_depth).

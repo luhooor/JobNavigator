@@ -127,6 +127,15 @@ async def _fetch_opencode_go(key: str) -> list:
     return [{"id": m.get("id"), "name": m.get("id")} for m in data if m.get("id")]
 
 
+async def _fetch_custom(key: str, base: str) -> list:
+    """Models from the Custom provider's own OpenAI-compatible endpoint (`base`), with its key."""
+    async with httpx.AsyncClient(timeout=15) as client:
+        resp = await client.get(f"{base}/models", headers={"Authorization": f"Bearer {key}"})
+        resp.raise_for_status()
+        data = resp.json().get("data", [])
+    return [{"id": m.get("id"), "name": m.get("name") or m.get("id")} for m in data if m.get("id")]
+
+
 @router.get("/efforts")
 async def list_efforts():
     """Reasoning-effort values per provider for the Settings pickers; a provider not listed takes none."""
@@ -140,6 +149,7 @@ async def list_models(provider: str = "openrouter"):
     now = time.time()
     db = SessionLocal()
     key = ""
+    base = ""
     try:
         if provider == "openrouter":
             pass
@@ -147,6 +157,16 @@ async def list_models(provider: str = "openrouter"):
             # Go's catalog is public: an empty key (none set, or a member on own without one)
             # still lists it; a key, when set, is the account's own (cached per key below).
             key = _resolve_key(db, "opencode_go")
+        elif provider == "custom":
+            # Any OpenAI-compatible gateway: needs both an address and a key, and the catalog is
+            # the account's own (cached per key below, as for the other keyed providers).
+            from backend.analyzer.llm_client import local_base_url
+            key = _resolve_key(db, "custom")
+            base = (local_base_url("custom") or "").rstrip("/")
+            if not base:
+                raise HTTPException(400, "No address for the Custom endpoint — set it in Settings first.")
+            if not key:
+                raise HTTPException(400, "No API key for the Custom endpoint — set one in Settings first.")
         elif provider in ("openai", "claude_api", "claude_code"):
             # Claude Code (subscription) serves the same models as Claude API, so it
             # shares the Anthropic catalog — resolved via any configured Anthropic key.
@@ -174,6 +194,8 @@ async def list_models(provider: str = "openrouter"):
         fetch = _fetch_openrouter()
     elif provider == "opencode_go":
         fetch = _fetch_opencode_go(key)
+    elif provider == "custom":
+        fetch = _fetch_custom(key, base)
     else:
         fetch = _fetch_openai(key) if provider == "openai" else _fetch_anthropic(key)
 
