@@ -14,6 +14,11 @@ os.environ.setdefault("MT_STRICT", "1")
 # and send the test accounts' providers to the real runner manager. Unset, as in CI:
 # the backend then defaults to off and the manager's own tests to on.
 os.environ.pop("JN_RUNNER_MANAGEMENT", None)
+# LinkedIn 429 retry and inter-target pacing are real delays in production; disable by
+# default in tests so mocked runs stay instant (pacing/retry tests set them explicitly).
+os.environ.setdefault("JN_LINKEDIN_429_RETRY_SECONDS", "0")
+os.environ.setdefault("JN_LINKEDIN_PACING_SECONDS", "0")
+os.environ.setdefault("JN_LINKEDIN_429_COOLDOWN_SECONDS", "0")
 
 
 def pytest_configure(config):

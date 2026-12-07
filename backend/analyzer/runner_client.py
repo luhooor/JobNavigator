@@ -23,14 +23,42 @@ def _gate(provider):
     return held[1]
 
 
-async def complete(provider, prompt, system, model, max_tokens, *, account_id=None,
-                   claude_token="", effort=""):
+def _runner_endpoint(provider):
     from backend.runner_management import enabled, manager_url
     service = SERVICES[provider]
     env_name = "JN_" + service.upper().replace("-", "_") + "_URL"
-    base = os.getenv(env_name, f"http://{service}:8000").rstrip("/")
+    explicit = os.getenv(env_name, "").strip()
+    base = (explicit or f"http://{service}:8000").rstrip("/")
     if enabled():
         base = manager_url()
+    return service, env_name, explicit, base
+
+
+async def list_models(provider):
+    """Fetch live model ids from a CLI runner (e.g. `agy models`)."""
+    service, _env_name, _explicit, base = _runner_endpoint(provider)
+    try:
+        token = ensure_token()
+    except (OSError, RuntimeError):
+        raise NonRetryableLLMError("Cannot read or create the shared runner credential") from None
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(35, connect=5), trust_env=False) as client:
+            response = await client.get(f"{base}/v1/models", headers={"Authorization": f"Bearer {token}"})
+    except httpx.HTTPError:
+        raise RuntimeError(f"{service} is unavailable") from None
+    data = response.json()
+    if not response.is_success or not isinstance(data, dict) or data.get("protocol") != PROTOCOL_VERSION:
+        raise RuntimeError(f"{service} returned an error listing models")
+    models = data.get("models")
+    if not isinstance(models, list):
+        raise RuntimeError(f"{service} returned an invalid model list")
+    return models
+
+
+async def complete(provider, prompt, system, model, max_tokens, *, account_id=None,
+                   claude_token="", effort=""):
+    from backend.runner_management import enabled
+    service, _env_name, explicit, base = _runner_endpoint(provider)
     payload = {"protocol": PROTOCOL_VERSION, "provider": provider, "prompt": prompt, "system": system,
                "model": model, "max_tokens": max_tokens, "effort": effort,
                "account_id": str(account_id) if account_id is not None else None,
@@ -53,6 +81,9 @@ async def complete(provider, prompt, system, model, max_tokens, *, account_id=No
         if enabled():
             raise NonRetryableLLMError(
                 "Runner manager is unavailable. Check provider status in Settings > Models and the runner-manager service.") from None
+        if explicit:
+            raise NonRetryableLLMError(
+                f"{service} is unavailable at {base} — start the local runner (bash dev.sh).") from None
         raise NonRetryableLLMError(
             f"{service} is unavailable. Enable its Compose profile and run "
             f"`docker compose up -d {service}`.") from None

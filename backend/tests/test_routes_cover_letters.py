@@ -504,3 +504,33 @@ def test_create_without_template_uses_the_setting(api_client, test_db):
 def test_patch_settings_validates_cover_letter_template(api_client, test_db, value, status):
     _seed_first_run(test_db)
     assert api_client.patch("/api/settings", json={"cover_letter_template": value}).status_code == status
+
+
+# ── Download filename (mirrors _resume_download_name) ────────────────────────
+
+def test_cover_letter_download_name_matches_resume_convention(test_db):
+    from datetime import datetime, timedelta, timezone
+    from backend.api.routes_cover_letters import _cover_letter_download_name
+    from backend.models.db import CoverLetter
+
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    j1 = Job(id=uuid.uuid4(), external_id="cl-dl-1", title="PM", company="interislandgroup", url="https://a/1", short_id=493)
+    j2 = Job(id=uuid.uuid4(), external_id="cl-dl-2", title="Senior PM", company="InterIslandGroup", url="https://a/2", short_id=494)
+    j3 = Job(id=uuid.uuid4(), external_id="cl-dl-3", title="Lead PM", company="Acme Corp", url="https://a/3", short_id=495)
+    test_db.add_all([j1, j2, j3])
+    test_db.flush()
+
+    hdr = {"header": {"name": "Yanuar Luhur Kurniawan"}}
+    c_unlinked = CoverLetter(id=uuid.uuid4(), name="General", json_data=hdr, created_at=t0)
+    c1 = CoverLetter(id=uuid.uuid4(), name="CL 1", job_id=j1.id, json_data=hdr, created_at=t0 + timedelta(seconds=1))
+    c2 = CoverLetter(id=uuid.uuid4(), name="CL 2", job_id=j2.id, json_data=hdr, created_at=t0 + timedelta(seconds=2))
+    c3 = CoverLetter(id=uuid.uuid4(), name="CL 3", job_id=j3.id, json_data=hdr, created_at=t0 + timedelta(seconds=3))
+    c_no_hdr = CoverLetter(id=uuid.uuid4(), name="Blank", json_data={}, created_at=t0 + timedelta(seconds=4))
+    test_db.add_all([c_unlinked, c1, c2, c3, c_no_hdr])
+    test_db.commit()
+
+    assert _cover_letter_download_name(test_db, c_unlinked) == "Yanuar_CoverLetter"
+    assert _cover_letter_download_name(test_db, c1) == "Yanuar_CoverLetter_interislandgroup"
+    assert _cover_letter_download_name(test_db, c2) == "Yanuar_CoverLetter_InterIslandGroup_1"
+    assert _cover_letter_download_name(test_db, c3) == "Yanuar_CoverLetter_Acme_Corp"
+    assert _cover_letter_download_name(test_db, c_no_hdr) == "CoverLetter"

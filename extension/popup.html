@@ -252,11 +252,18 @@
       </div>
     </div>
 
-    <!-- captured strip -->
+    <!-- captured strip: LinkedIn -->
     <div class="strip hide" id="capturedStrip">
       <div class="strip-dot"></div>
       <div class="strip-tx"><b id="capturedCount">0</b> jobs captured from LinkedIn</div>
       <div class="strip-cta"><div>Send to job feed</div><div class="strip-arw"></div></div>
+    </div>
+
+    <!-- captured strip: GulfTalent -->
+    <div class="strip hide" id="gtCapturedStrip">
+      <div class="strip-dot"></div>
+      <div class="strip-tx" id="gtStripTx"><b id="gtCapturedCount">0</b> jobs captured from GulfTalent</div>
+      <div class="strip-cta" id="gtStripCta"><div>Send to job feed</div><div class="strip-arw"></div></div>
     </div>
 
     <!-- footer -->
@@ -272,6 +279,20 @@
       <div class="card hide" id="liInfoCard">
         <div>Reads the jobs you have saved in your personal LinkedIn Collections and sends them to the Job Feed.</div>
         <div class="link" id="liClear">Clear captured</div>
+      </div>
+      <div class="hair"></div>
+
+      <!-- GulfTalent -->
+      <div class="frow">
+        <div class="fname">GulfTalent capture</div>
+        <div class="info" id="gtInfo">i</div>
+        <div class="grow"></div>
+        <div class="cnt mono hide" id="gtCount">0 jobs</div>
+        <div class="tgl" id="gtToggle" data-on="true"><div class="knob"></div></div>
+      </div>
+      <div class="card hide" id="gtInfoCard">
+        <div>Passively collects job listings as you browse gulftalent.com in Chrome, enriches descriptions from your session, and sends them to the Job Feed.</div>
+        <div class="link" id="gtClear">Clear captured</div>
       </div>
       <div class="hair"></div>
 

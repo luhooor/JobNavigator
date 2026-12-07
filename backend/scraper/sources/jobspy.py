@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -124,6 +125,74 @@ def _errors_of(jobs_df) -> dict:
     """{board: text} for each board that failed in one scrape_jobs() call."""
     raw = (getattr(jobs_df, "attrs", None) or {}).get("errors") or {}
     return {str(site).lower(): _describe_error(str(site).lower(), msg) for site, msg in raw.items()}
+
+
+def _linkedin_retry_delay() -> float:
+    """Seconds to wait before a single LinkedIn-only retry after HTTP 429 (0 disables)."""
+    try:
+        return max(0.0, float(os.getenv("JN_LINKEDIN_429_RETRY_SECONDS") or 20.0))
+    except ValueError:
+        return 20.0
+
+
+def _retry_linkedin_429(scrape_jobs, kwargs: dict, jobs_df, captured: dict):
+    """When LinkedIn hits HTTP 429, back off once and retry LinkedIn alone from the offset
+    already returned, leaving the other boards untouched.
+
+    Returns (jobs_df, captured). If the retry succeeds cleanly, the 429 error is cleared;
+    if it still fails, any newly returned rows are kept alongside the error."""
+    import pandas as pd
+
+    delay = _linkedin_retry_delay()
+    if delay <= 0:
+        return jobs_df, captured
+    sites = [str(s).lower() for s in (kwargs.get("site_name") or [])]
+    if "linkedin" not in sites or captured.get("linkedin") != "429":
+        return jobs_df, captured
+
+    li_count = 0
+    if jobs_df is not None and not jobs_df.empty and "site" in jobs_df.columns:
+        li_count = int((jobs_df["site"].astype(str).str.lower() == "linkedin").sum())
+    wanted = int(kwargs.get("results_wanted") or 50)
+    remaining = wanted - li_count
+    if remaining <= 0:
+        return jobs_df, captured
+
+    logger.info(
+        f"JobSpy LinkedIn hit 429 after {li_count}/{wanted} rows; "
+        f"cooling down {delay:.1f}s before retrying LinkedIn (offset={li_count}, remaining={remaining})"
+    )
+    time.sleep(delay)
+
+    retry_kwargs = {
+        **kwargs,
+        "site_name": ["linkedin"],
+        "results_wanted": remaining,
+        "offset": li_count,
+    }
+    try:
+        retry_df = scrape_jobs(**retry_kwargs)
+    except Exception as e:
+        logger.warning(f"JobSpy LinkedIn 429 retry failed: {e}")
+        return jobs_df, captured
+
+    retry_errors = _errors_of(retry_df)
+    if retry_df is not None and not retry_df.empty:
+        if jobs_df is None or jobs_df.empty:
+            jobs_df = retry_df
+        else:
+            if "job_url" in jobs_df.columns and "job_url" in retry_df.columns:
+                existing_urls = set(jobs_df["job_url"].dropna().astype(str))
+                retry_df = retry_df[~retry_df["job_url"].astype(str).isin(existing_urls)]
+            if not retry_df.empty:
+                jobs_df = pd.concat([jobs_df, retry_df], ignore_index=True)
+
+    new_captured = dict(captured)
+    if "linkedin" not in retry_errors:
+        new_captured.pop("linkedin", None)
+    else:
+        new_captured["linkedin"] = retry_errors["linkedin"]
+    return jobs_df, new_captured
 
 
 def jobspy_kwargs(search, proxy_url: str = None) -> dict:
@@ -342,6 +411,7 @@ def _run_sync(search, proxy_url: str = None, shared=None) -> dict:
             logger.info(f"Running JobSpy search: {search.name} — term='{search.search_term}', sources={sources}")
             jobs_df = scrape_jobs(**kwargs)
             captured = _errors_of(jobs_df)
+            jobs_df, captured = _retry_linkedin_429(scrape_jobs, kwargs, jobs_df, captured)
         else:
             own_results, own_hours = kwargs["results_wanted"], kwargs["hours_old"]
             kwargs["results_wanted"] = shared.params.get("results_wanted") or own_results
@@ -351,7 +421,7 @@ def _run_sync(search, proxy_url: str = None, shared=None) -> dict:
                 logger.info(f"Running shared JobSpy search: {search.name} — term='{search.search_term}', "
                             f"sources={sources}, results={kwargs['results_wanted']}, hours={kwargs['hours_old']}")
                 df = scrape_jobs(**kwargs)
-                return df, _errors_of(df)
+                return _retry_linkedin_429(scrape_jobs, kwargs, df, _errors_of(df))
             jobs_df, captured = shared.get_sync(_fetch)
             jobs_df = trim_postings(jobs_df, own_results, own_hours,
                                     kwargs["results_wanted"], kwargs["hours_old"])

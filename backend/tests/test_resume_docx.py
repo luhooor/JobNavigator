@@ -70,17 +70,37 @@ def test_docx_download_headers_for_a_base_resume(client, test_db):
     response, _ = _fetch(client, _resume(test_db))
     assert response.headers["content-type"] == DOCX_TYPE
     assert response.content[:2] == b"PK"
-    assert 'filename="DanaOkonkwo_BaseCV_Resume.docx"' in response.headers["content-disposition"]
+    assert 'filename="Dana_Resume.docx"' in response.headers["content-disposition"]
 
 
 def test_docx_filename_matches_the_pdf_one_for_a_copy(client, test_db):
     response, _ = _fetch(client, _copy(test_db))
-    assert 'filename="DanaOkonkwo_BaseCV_Resume_4242.docx"' in response.headers["content-disposition"]
+    assert 'filename="Dana_Resume_Acme.docx"' in response.headers["content-disposition"]
+
+
+def test_download_name_numbers_duplicate_companies(test_db):
+    from datetime import datetime, timedelta, timezone
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    job1 = make_job(test_db, title="SWE 1", company="Google", short_id=101)
+    job2 = make_job(test_db, title="SWE 2", company="Google", short_id=102)
+    job3 = make_job(test_db, title="SWE 3", company="google", short_id=103)
+    job_other = make_job(test_db, title="SWE", company="Acme Corp.", short_id=104)
+
+    data = {**DATA, "header": {**DATA["header"], "name": "Yanuar Luhur Kurniawan"}}
+    r1 = _resume(test_db, data=data, is_base=False, job_id=job1.id, created_at=t0)
+    r2 = _resume(test_db, data=data, is_base=False, job_id=job2.id, created_at=t0 + timedelta(minutes=1))
+    r3 = _resume(test_db, data=data, is_base=False, job_id=job3.id, created_at=t0 + timedelta(minutes=2))
+    r_other = _resume(test_db, data=data, is_base=False, job_id=job_other.id, created_at=t0 + timedelta(minutes=3))
+
+    assert _resume_download_name(test_db, r1) == "Yanuar_Resume_Google"
+    assert _resume_download_name(test_db, r2) == "Yanuar_Resume_Google_1"
+    assert _resume_download_name(test_db, r3) == "Yanuar_Resume_google_2"
+    assert _resume_download_name(test_db, r_other) == "Yanuar_Resume_Acme_Corp"
 
 
 def test_download_name_tolerates_a_missing_header_and_drops_quotes(test_db):
     resume = Resume(id=uuid.uuid4(), name='My "CV"', is_base=True, json_data={"header": None})
-    assert _resume_download_name(test_db, resume) == "Resume_MyCV_Resume"
+    assert _resume_download_name(test_db, resume) == "Resume"
 
 
 def test_docx_page_size_follows_format(client, test_db):
@@ -264,17 +284,18 @@ def test_an_empty_contact_text_keeps_its_job_token(test_db):
 
 # ── download filename (R30 D-03) ─────────────────────────────────────────────
 
-@pytest.mark.parametrize("name,base,ascii_stem,utf8_stem", [
-    ("José Müller", "Base CV", "JoseMuller_BaseCV_Resume", "JoséMüller_BaseCV_Resume"),
-    ("Dana Okonkwo", "Base CV", "DanaOkonkwo_BaseCV_Resume", "DanaOkonkwo_BaseCV_Resume"),
-    ("Дана", "Базовое", "Resume", "Дана_Базовое_Resume"),
-    ("王小明", "CV", "CV_Resume", "王小明_CV_Resume"),
-    ("Søren Łukasz Straße", "Æble", "SorenLukaszStrasse_AEble_Resume", "SørenŁukaszStraße_Æble_Resume"),
+@pytest.mark.parametrize("name,company,ascii_stem,utf8_stem", [
+    ("José Müller", None, "Jose_Resume", "José_Resume"),
+    ("Dana Okonkwo", "Acme", "Dana_Resume_Acme", "Dana_Resume_Acme"),
+    ("Дана", "Ромашка", "Resume", "Дана_Resume_Ромашка"),
+    ("王小明", "Acme", "Resume_Acme", "王小明_Resume_Acme"),
+    ("Søren Łukasz Straße", "Æble", "Soren_Resume_AEble", "Søren_Resume_Æble"),
 ])
-def test_docx_filename_keeps_a_non_ascii_name(client, test_db, name, base, ascii_stem, utf8_stem):
+def test_docx_filename_keeps_a_non_ascii_name(client, test_db, name, company, ascii_stem, utf8_stem):
     from urllib.parse import quote, unquote
 
-    resume = _resume(test_db, data={**DATA, "header": {**DATA["header"], "name": name}}, name=base)
+    job_id = make_job(test_db, title="Role", company=company).id if company else None
+    resume = _resume(test_db, data={**DATA, "header": {**DATA["header"], "name": name}}, job_id=job_id, is_base=not company)
     response, _ = _fetch(client, resume)
     disposition = response.headers["content-disposition"]
     assert f'filename="{ascii_stem}.docx"' in disposition

@@ -5,7 +5,7 @@ import { track } from '../telemetry'
 import { useFlushBeforeSwitch } from '../accounts'
 import { useToasts, ToastStack } from '../Toast'
 import ConfirmDialog from '../ConfirmDialog'
-import { useEscape, useSettled, NBSP, DASH } from '../hooks'
+import { useEscape, useSettled, fetchRunOutcome, runFailed, runFailureReason, NBSP, DASH } from '../hooks'
 import { Button, Card, Check, CopyGlyph, DashedAdd, Dot, FooterRow, GlyphBadge, Heading, HeaderRow, Helper, IconButton, Input, Label, Link, Menu, MenuItem, ModalPanel, Mono, PageTitle, Pill, Row, SectionHead, Segmented, Spinner, Textarea } from '../ui'
 import { PICK_KEY, clickMods, clickSelection, pruneSelection } from './rowSelect'
 import { useApifyBoards, apifySourceLabel } from '../apifyBoards'
@@ -48,6 +48,7 @@ const fmtSalary = (lo, hi) => {
 const srcLabel = (v, boards = []) => apifySourceLabel(boards, v, ' via Apify') || ({
   direct: 'a company scrape', manual: 'the Log application form', jobright: 'Jobright.ai', levels_fyi: 'Levels.fyi',
   linkedin_personal: 'LinkedIn Personal', linkedin_extension: 'the LinkedIn extension',
+  gulftalent_extension: 'the GulfTalent extension',
   extension: 'the extension', freehire: 'freehire.me', caribbeanjobs: 'caribbeanjobs.com', trulyremote: 'trulyremotework.com',
   behance: 'Behance', hollylist: 'hollylist.com', wanacreate: 'wanacreate.art', himalayas: 'himalayas.app', eluta: 'eluta.ca', dribbble: 'Dribbble', artstation: 'ArtStation', workwithindies: 'workwithindies.com',
 }[v] || (v ? v.replace(/^jobspy_/, '').replace(/_/g, ' ') : 'the Job Feed'))
@@ -124,10 +125,16 @@ export default function Applications() {
   const [checked, setChecked] = useState(() => new Set())
   const lastIdx = useRef(null)
   const [bulkBusy, setBulkBusy] = useState(false)   // one bulk write at a time
+  const [checkingEmail, setCheckingEmail] = useState(false)
+  const emailRunId = useRef(null)
+  const mounted = useRef(true)
   const timers = useRef([])
   const notesTimer = useRef(null)
   const notesPending = useRef(null)
-  useEffect(() => () => { timers.current.forEach(clearTimeout); clearTimeout(notesTimer.current) }, [])
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false; timers.current.forEach(clearTimeout); clearTimeout(notesTimer.current) }
+  }, [])
   // load() sequence guard: a slow full-list reload landing after a newer one must not
   // stomp the newer response. patchSeq is the same idea per-row, for `patch()` below.
   const loadSeq = useRef(0)
@@ -165,6 +172,56 @@ export default function Applications() {
   }, [pushToast])
   // waits for the one request before drawing anything (an empty pane, never a spinner), via the shared hook.
   const { ready: loaded } = useSettled([() => load()])
+  // Pick up an in-flight email_check run if the user navigated away and back.
+  useEffect(() => {
+    api.get('/monitor/active').then(({ data }) => {
+      const run = (data || []).find((r) => r.job_type === 'email_check')
+      if (!mounted.current || !run) return
+      emailRunId.current = run.run_id || null
+      setCheckingEmail(true)
+    }).catch(() => { /* silent: optional initial check */ })
+  }, [])
+  // Poll /monitor/active while a Gmail check is in flight; refresh applications once it settles.
+  useEffect(() => {
+    if (!checkingEmail) return
+    const iv = setInterval(async () => {
+      try {
+        const { data: runs } = await api.get('/monitor/active')
+        if (!mounted.current) { clearInterval(iv); return }
+        if ((runs || []).some((r) => r.job_type === 'email_check')) return
+        clearInterval(iv)
+        setCheckingEmail(false)
+        const runId = emailRunId.current
+        emailRunId.current = null
+        const run = await fetchRunOutcome(runId, 'email_check')
+        if (!mounted.current) return
+        if (runFailed(run)) {
+          pushToast({ kind: 'error', msg: `Gmail check failed — ${runFailureReason(run)}` })
+          return
+        }
+        await load()
+        window.dispatchEvent(new CustomEvent('jn:counts-changed'))
+        pushToast({ kind: 'success', msg: run?.result_summary || 'Gmail check finished' })
+      } catch { /* silent: next tick retries */ }
+    }, 2000)
+    return () => clearInterval(iv)
+  }, [checkingEmail, load, pushToast])
+  const checkEmailNow = async () => {
+    if (checkingEmail) return
+    setCheckingEmail(true)
+    try {
+      const { data } = await api.post('/email/check-now')
+      if (!mounted.current) return
+      emailRunId.current = data?.run_id || null
+    } catch (e) {
+      if (!mounted.current) return
+      // 409 means an email_check run is already in flight — keep the spinner until the poller sees it finish.
+      if (e.response?.status === 409) { pushToast({ kind: 'progress', msg: 'Gmail check is already running' }); return }
+      console.error(e)
+      setCheckingEmail(false)
+      pushToast({ kind: 'error', msg: 'Could not start Gmail check' + errSuffix(e) })
+    }
+  }
   // the interview draft belongs to the application it was opened on —
   // carrying it to the next row posted it against the wrong application
   useEffect(() => { setIntForm(false); setIntWhat(''); setIntWhen(''); setIntWhere(''); setIntPrep(''); setEditIv(null) }, [sel])
@@ -468,6 +525,9 @@ export default function Applications() {
           <span style={{ fontSize: 13, lineHeight: '20px', color: 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{countLine}</span>
         </div>
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10 }}>
+          <Button variant="secondary" busy={checkingEmail} onClick={checkEmailNow}>
+            {checkingEmail ? 'Checking Gmail…' : 'Check Gmail'}
+          </Button>
           <Button onClick={() => { closeAll(); setLogOpen(true) }}>+ Log application</Button>
         </div>
       </HeaderRow>

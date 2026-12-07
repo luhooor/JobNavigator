@@ -269,3 +269,87 @@ def test_antigravity_refuses_when_the_shipped_deny_list_is_missing(monkeypatch, 
     monkeypatch.setattr(llm_client, "_AGY_SETTINGS_SOURCE", str(tmp_path / "gone.json"))
     with pytest.raises(NonRetryableLLMError, match="deny list is missing"):
         llm_client._agy_install_settings()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_session_settings_passes_flag_without_touching_user_settings(monkeypatch, tmp_path):
+    """Native host runs set JN_AGY_SESSION_SETTINGS=1 so agy enforces the deny list for that
+    call via --settings without overwriting the user's personal settings.json."""
+    source = tmp_path / "deny.json"
+    source.write_text(json.dumps({"toolPermission": "strict",
+                                  "permissions": {"deny": ["command(*)", "read_file(/)"]}}))
+    state = tmp_path / "state"
+    state.mkdir()
+    user_settings = state / "settings.json"
+    user_settings.write_text('{"toolPermission": "auto"}')
+
+    monkeypatch.setenv("JN_AGY_SESSION_SETTINGS", "1")
+    monkeypatch.setattr(llm_client, "_AGY_SETTINGS_SOURCE", str(source))
+    monkeypatch.setattr(llm_client, "_AGY_STATE", str(state))
+
+    process = FakeProcess(stdout=_events(_result()))
+    calls = []
+    asserted = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append((args, kwargs))
+        return process
+
+    monkeypatch.setattr(llm_client.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(llm_client, "_agy_discard", lambda cid: None)
+    monkeypatch.setattr(llm_client, "_agy_assert_denied", lambda path, rules: asserted.append(rules))
+
+    res = await llm_client._call_antigravity_cli("prompt", "system", "gemini-4-carbon-low", 100)
+
+    assert res["text"] == "matched"
+    args, _ = calls[0]
+    assert args[args.index("--settings") + 1] == str(source)
+    assert "--disable-slash-commands" in args
+    assert args[-1] == "-p="
+    assert asserted == [["command(*)", "read_file(/)"]]
+    # Personal settings.json stayed completely untouched.
+    assert json.loads(user_settings.read_text()) == {"toolPermission": "auto"}
+
+
+@pytest.mark.asyncio
+async def test_antigravity_list_models_parses_tab_separated_output(monkeypatch):
+    async def fake_run_cli(cmd, stdin, env=None, timeout=None, cwd=None):
+        assert cmd == ["agy", "models"]
+        out = (
+            "Fetching available models...\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n"
+        ).encode()
+        return 0, out, b""
+
+    monkeypatch.setattr(llm_client, "_run_cli", fake_run_cli)
+    models = await llm_client.list_models("antigravity_cli")
+    assert models == [
+        {"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+        {"id": "claude-sonnet-5-5-medium", "name": "Claude Sonnet 5.5 (Medium)"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_antigravity_models_endpoint_uses_runner_and_falls_back_to_builtin(monkeypatch):
+    from backend.api import routes_llm
+    routes_llm._cache.clear()
+
+    async def live_models(provider):
+        assert provider == "antigravity_cli"
+        return [{"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}]
+
+    monkeypatch.setattr("backend.analyzer.runner_client.list_models", live_models)
+    res = await routes_llm.list_models(provider="antigravity_cli")
+    assert res["cached"] is False
+    assert res["models"] == [{"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}]
+
+    routes_llm._cache.clear()
+
+    async def offline(provider):
+        raise RuntimeError("antigravity-runner is unavailable")
+
+    monkeypatch.setattr("backend.analyzer.runner_client.list_models", offline)
+    fallback = await routes_llm.list_models(provider="antigravity_cli")
+    assert fallback["builtin"] is True
+    assert any(m["id"] == "gemini-4-neon-high" for m in fallback["models"])

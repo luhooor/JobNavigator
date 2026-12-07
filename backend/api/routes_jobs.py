@@ -775,6 +775,23 @@ def _known_posting(db, external_id: str, content_hash: str, url: str | None = No
     return row
 
 
+_EXTENSION_SOURCES = frozenset({"extension", "gulftalent_extension"})
+_GULFTALENT_BATCH_CAP = 100
+
+
+def _is_gulftalent_url(url: str) -> bool:
+    """True when `url` is an http(s) link on gulftalent.com (or a subdomain)."""
+    from urllib.parse import urlparse
+    try:
+        parsed = urlparse(url or "")
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host == "gulftalent.com" or host.endswith(".gulftalent.com")
+
+
 @router.post("/save-from-extension")
 async def save_from_extension(body: dict, db: Session = Depends(get_db)):
     """Save a job from the Chrome Extension to the Job Feed (no application created), running the same enrichment as LinkedIn passive capture: Extension search title/company filters, salary extraction, H-1B/body-exclusion scan, and auto-score when configured."""
@@ -789,6 +806,9 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
     company = str_field(body, "company")
     url = str_field(body, "url")
     description = str_field(body, "description") or None
+    location = str_field(body, "location") or None
+    raw_source = str_field(body, "source")
+    source = raw_source if raw_source in _EXTENSION_SOURCES else "extension"
     if not title or not company or not url:
         raise HTTPException(status_code=400, detail="title, company, and url are required")
 
@@ -804,6 +824,10 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
     if existing:
         if existing.status == "skip":
             existing.status = "new"
+        changed = False
+        if location and not existing.location:
+            existing.location = location
+            changed = True
         # Backfill description if missing — share salary fallback shape with insert path.
         if description and not existing.description:
             existing.description = description
@@ -811,6 +835,9 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
             _hd = await resolve_company_h1b(db, existing.company or "", allow_live=False)
             apply_salary_to_job(existing, (_hd or {}).get("median_salary"))
             apply_arrangement_to_job(existing)
+            apply_location_to_job(existing)
+            changed = True
+        elif changed:
             apply_location_to_job(existing)
         db.commit()
         # `saved` is the field the extension reads — a row sitting at `ignored` never
@@ -857,8 +884,9 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
         company=company,
         title=title,
         url=url,
+        location=location,
         description=description,
-        source="extension",
+        source=source,
         search_id=ext_search.id if ext_search else None,
         status="new",
     )
@@ -929,6 +957,86 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
     if job.status == "ignored":
         out["reason"] = reject_message or "filtered out by your Extension search rules"
     return out
+
+
+@router.post("/gulftalent-import")
+async def gulftalent_import(request: Request, db: Session = Depends(get_db)):
+    """Accept a batch of GulfTalent jobs captured in the user's Chrome browser and ingest them
+    through the same filter, dedup, enrichment and auto-score pipeline as save-from-extension."""
+    from backend.models.db import ScrapeLog, Search
+    import time as _time
+
+    t0 = _time.time()
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail="Body must be a JSON object")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=422, detail="Body must be a JSON object")
+
+    raw_jobs = data.get("jobs", [])
+    if raw_jobs is None:
+        raw_jobs = []
+    if not isinstance(raw_jobs, (list, tuple)):
+        raise HTTPException(status_code=422, detail="jobs must be a list")
+
+    items = list(raw_jobs)[:_GULFTALENT_BATCH_CAP]
+    if not items:
+        return {"received": 0, "new": 0, "duplicates": 0, "filtered": 0, "skipped": 0}
+
+    new_count = 0
+    dup_count = 0
+    filtered_count = 0
+    skipped_count = 0
+    seen_urls: set[str] = set()
+
+    for raw in items:
+        if not isinstance(raw, dict):
+            skipped_count += 1
+            continue
+        title = str(raw.get("title") or "").strip()
+        url = str(raw.get("url") or "").strip()
+        company = str(raw.get("company") or "").strip() or "Confidential (GulfTalent)"
+        location = str(raw.get("location") or "").strip()
+        description = str(raw.get("description") or "").strip()
+        if not title or not url or not _is_gulftalent_url(url) or url in seen_urls:
+            skipped_count += 1
+            continue
+        seen_urls.add(url)
+
+        payload = {
+            "title": title[:300],
+            "company": company[:200],
+            "url": url[:2000],
+            "description": description[:20000],
+            "location": location[:200],
+            "source": "gulftalent_extension",
+        }
+        res = await save_from_extension(payload, db=db)
+        if not res.get("new"):
+            dup_count += 1
+        elif res.get("saved"):
+            new_count += 1
+        else:
+            filtered_count += 1
+
+    ext_search = db.query(Search).filter(Search.search_mode == "extension").first()
+    db.add(ScrapeLog(
+        search_id=ext_search.id if ext_search else None,
+        source="gulftalent_extension",
+        jobs_found=new_count + dup_count + filtered_count,
+        new_jobs=new_count,
+        duration_seconds=round(_time.time() - t0, 2),
+    ))
+    db.commit()
+
+    return {
+        "received": len(items),
+        "new": new_count,
+        "duplicates": dup_count,
+        "filtered": filtered_count,
+        "skipped": skipped_count,
+    }
 
 
 # Statuses a hand-added feed job may start at. `applied` is not one of them:

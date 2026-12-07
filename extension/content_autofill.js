@@ -16,7 +16,8 @@
     chrome.storage.sync.get(['serverUrl', 'previewUnblock'], (s) => {
       let host = 'localhost';
       try { host = new URL(s.serverUrl || 'http://localhost').hostname.toLowerCase(); } catch (_) {}
-      if (location.hostname.toLowerCase() !== host || s.previewUnblock === false) return;
+      const hosts = (host === 'localhost' || host === '127.0.0.1') ? ['localhost', '127.0.0.1'] : [host];
+      if (!hosts.includes(location.hostname.toLowerCase()) || s.previewUnblock === false) return;
       document.documentElement.setAttribute('data-jn-ext', chrome.runtime.getManifest().version || '1');
     });
   } catch (_) {}

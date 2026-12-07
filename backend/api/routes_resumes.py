@@ -327,6 +327,7 @@ def _render_html(json_data: dict, template_name: str, page_format: str) -> str:
     if not isinstance(content.get("header"), dict):
         content["header"] = dict(_EMPTY_RESUME["header"])
     content["header"] = {**_EMPTY_RESUME["header"], **content["header"]}
+    content["skills"] = _normalize_skills(content.get("skills"))
     content = _render_safe_links(content)
     html = template.render(
         **content,
@@ -342,6 +343,25 @@ def _as_text(value) -> str:
     if value is None:
         return ""
     return value if isinstance(value, str) else str(value)
+
+
+def _normalize_skills(skills) -> dict:
+    """Normalize skills to `{category: 'a, b, c'}` so Jinja templates and editors never
+    render a Python list literal like `['Selenium', 'Java']`."""
+    def _join(val) -> str:
+        if isinstance(val, (list, tuple)):
+            return ", ".join(s for s in (str(x).strip() for x in val) if s)
+        return _as_text(val)
+
+    if isinstance(skills, dict):
+        return {str(k): _join(v) for k, v in skills.items()}
+    if isinstance(skills, list):
+        out = {}
+        for item in skills:
+            if isinstance(item, dict) and item.get("category"):
+                out[str(item["category"])] = _join(item.get("items"))
+        return out
+    return {}
 
 
 def _header_name(json_data) -> str:
@@ -1168,7 +1188,7 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                         base_exp[i]["description"] = llm_job["description"]
             tailored_data["experience"] = base_exp
         if "skills" in llm_result:
-            tailored_data["skills"] = llm_result["skills"]
+            tailored_data["skills"] = _normalize_skills(llm_result["skills"])
 
         # A copy tailored from a pasted description has no Job row, so keep the text
         # it was written against on the copy under an "_"-prefixed key, which _render_html and the editors ignore.
@@ -1447,8 +1467,9 @@ async def export_pdf(resume_id: str, template: Optional[str] = None, format: Opt
         if page_count < 1:
             page_count = 1
     except Exception as e:
-        logger.error(f"PDF generation failed: {e}")
-        raise HTTPException(status_code=500, detail=f"PDF generation failed: {str(e)}")
+        err = str(e) or type(e).__name__
+        logger.error(f"PDF generation failed: {err}")
+        raise HTTPException(status_code=500, detail=f"PDF generation failed: {err}")
 
     headers = {
         "Content-Disposition": _content_disposition(_resume_download_name(db, resume), "pdf"),
@@ -1464,20 +1485,57 @@ async def export_pdf(resume_id: str, template: Optional[str] = None, format: Opt
     )
 
 
+def _safe_filename_part(text: str) -> str:
+    """Keep letters (any script), digits, `-` and `_`, turning whitespace into `_`."""
+    cleaned = "".join(c for c in (text or "") if c.isalnum() or c in " -_").strip()
+    return re.sub(r"[\s_]+", "_", cleaned).strip("_-")
+
+
+def _document_download_name(db: Session, doc, model_cls, doc_type: str) -> str:
+    """A download's filename without the extension:
+    {FirstName}_{doc_type}_{Company} (or {FirstName}_{doc_type} when unlinked).
+    When the account has multiple documents of `model_cls` for the same company,
+    subsequent ones get _1, _2, …"""
+    raw_header = (_header_name(doc.json_data) or "").strip()
+    first_name = _safe_filename_part(raw_header.split()[0]) if raw_header else ""
+
+    parts = [p for p in (first_name, doc_type) if p]
+
+    if doc.job_id:
+        job_for_name = get_owned(db, Job, doc.job_id)
+        if job_for_name:
+            company = _safe_filename_part(job_for_name.company or "")
+            if company:
+                parts.append(company)
+                company_key = company.lower()
+                peers = (
+                    db.query(model_cls.id, Job.company)
+                    .join(Job, model_cls.job_id == Job.id)
+                    .order_by(model_cls.created_at.asc(), model_cls.id.asc())
+                    .all()
+                )
+                same_company_ids = [
+                    did for did, comp in peers
+                    if _safe_filename_part(comp or "").lower() == company_key
+                ]
+                if doc.id in same_company_ids:
+                    idx = same_company_ids.index(doc.id)
+                else:
+                    idx = len(same_company_ids)
+                if idx > 0:
+                    parts.append(str(idx))
+            elif job_for_name.short_id:
+                parts.append(str(job_for_name.short_id))
+
+    name = "_".join(parts) or doc_type
+    return re.sub(r'["\\\x00-\x1f\x7f]', "", name)
+
+
 def _resume_download_name(db: Session, resume: "Resume") -> str:
     """A download's filename without the extension, shared by /pdf and /docx:
-    {Name}_{Type}_Resume_{number}. Name is the candidate's header name, Type the base
-    résumé's name, number the linked job's short_id (left out when there is none)."""
-    header_name = (_header_name(resume.json_data) or "Resume").replace(" ", "")
-    base_name = (resume.name.split(" → ")[0] if " → " in (resume.name or "") else resume.name) or "Resume"
-    base_name = base_name.replace(" ", "")
-    number = ""
-    if resume.job_id:
-        job_for_name = get_owned(db, Job, resume.job_id)
-        if job_for_name and job_for_name.short_id:
-            number = f"_{job_for_name.short_id}"
-    name = f"{header_name}_{base_name}_Resume{number}"
-    return re.sub(r'["\\\x00-\x1f\x7f]', "", name)
+    {FirstName}_Resume_{Company} (or {FirstName}_Resume when unlinked). When the account
+    has multiple tailored résumés for the same company, subsequent ones get _1, _2, …"""
+    return _document_download_name(db, resume, Resume, "Resume")
 
 
 # Letters NFKD does not split into a base letter plus a mark.
@@ -1795,7 +1853,10 @@ async def parse_resume_pdf(pdf_bytes: bytes, db: Session) -> dict:
             raw_response = _resp["text"]
 
         try:
-            return _parse_model_json(raw_response)
+            parsed = _parse_model_json(raw_response)
+            if isinstance(parsed, dict) and "skills" in parsed:
+                parsed["skills"] = _normalize_skills(parsed["skills"])
+            return parsed
         except json.JSONDecodeError as e:
             logger.error(f"LLM returned invalid JSON for PDF import: {e}\nRaw: {raw_response[:500]}")
             raise HTTPException(status_code=422, detail="LLM returned invalid JSON. Try again or enter data manually.")
