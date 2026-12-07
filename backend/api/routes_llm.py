@@ -136,6 +136,12 @@ async def _fetch_custom(key: str, base: str) -> list:
     return [{"id": m.get("id"), "name": m.get("name") or m.get("id")} for m in data if m.get("id")]
 
 
+async def _fetch_antigravity_cli() -> list:
+    """Live models from the Antigravity CLI runner (`agy models`)."""
+    from backend.analyzer import runner_client
+    return await runner_client.list_models("antigravity_cli")
+
+
 @router.get("/efforts")
 async def list_efforts():
     """Reasoning-effort values per provider for the Settings pickers; a provider not listed takes none."""
@@ -152,6 +158,8 @@ async def list_models(provider: str = "openrouter"):
     base = ""
     try:
         if provider == "openrouter":
+            pass
+        elif provider == "antigravity_cli":
             pass
         elif provider == "opencode_go":
             # Go's catalog is public: an empty key (none set, or a member on own without one)
@@ -192,6 +200,8 @@ async def list_models(provider: str = "openrouter"):
         return {"models": hit["models"], "cached": True}
     if provider == "openrouter":
         fetch = _fetch_openrouter()
+    elif provider == "antigravity_cli":
+        fetch = _fetch_antigravity_cli()
     elif provider == "opencode_go":
         fetch = _fetch_opencode_go(key)
     elif provider == "custom":
@@ -214,6 +224,8 @@ async def list_models(provider: str = "openrouter"):
         logger.warning("model fetch failed (%s): %s", provider, e)
         if hit:
             return {"models": hit["models"], "cached": True, "stale": True}
+        if provider == "antigravity_cli":
+            return {"models": _builtin_models("antigravity_cli"), "cached": False, "builtin": True}
         raise HTTPException(502, "Could not reach the provider's model catalog.")
 
     models = [m for m in models if m.get("id")]

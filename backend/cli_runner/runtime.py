@@ -17,6 +17,13 @@ def _safe_env():
     allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "SSL_CERT_FILE",
                "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
                "http_proxy", "https_proxy", "no_proxy", "AGY_CLI_DISABLE_AUTO_UPDATE"}
+    if os.name == "nt":
+        allowed_upper = {k.upper() for k in allowed} | {
+            "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+            "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+            "PROGRAMDATA", "SYSTEMDRIVE", "NUMBER_OF_PROCESSORS", "OS",
+        }
+        return {key: value for key, value in os.environ.items() if key.upper() in allowed_upper}
     return {key: value for key, value in os.environ.items() if key in allowed}
 
 
@@ -112,11 +119,24 @@ _AGY_NO_TOOLS = ("Answer in this one reply, from the text below only. Do not cal
                  "there are no files to read and no commands to run.")
 # The deny list the image ships. It lives outside the state directory because agy rewrites
 # settings.json on every start, and a read-only copy there only makes that write fail.
-_AGY_SETTINGS_SOURCE = "/opt/antigravity-settings.json"
+# Outside Docker (native host runs), fall back to the repo's backend/antigravity-settings.json.
+_REPO_AGY_SETTINGS = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "antigravity-settings.json"
+)
+_AGY_SETTINGS_SOURCE = os.getenv("JN_AGY_SETTINGS_SOURCE") or (
+    "/opt/antigravity-settings.json" if os.path.exists("/opt/antigravity-settings.json")
+    else _REPO_AGY_SETTINGS
+)
 # MT-15: the state dir of the agy call in flight when it is not the default (a member with its
 # own logins runs agy with HOME=~/.gemini/accounts/<id>). The helpers below read it, so the
 # deny list goes into, and the transcript is cleared from, the directory that agy uses.
 _agy_state_override: ContextVar[Optional[str]] = ContextVar("jn_agy_state", default=None)
+
+
+def _agy_use_session_settings() -> bool:
+    """When enabled (native host runs), pass the deny list via `agy --settings` for that call
+    only instead of overwriting the user's personal `~/.gemini/antigravity-cli/settings.json`."""
+    return os.getenv("JN_AGY_SESSION_SETTINGS", "").strip().lower() in ("1", "true", "yes")
 
 
 def _agy_state() -> str:
@@ -263,14 +283,9 @@ def _agy_conversation_id(stdout: bytes) -> str:
     return ""
 
 
-def _agy_install_settings() -> list[str]:
-    """Put the shipped deny list where agy reads it, and answer with the rules it must honour.
-    agy rewrites settings.json as it starts, so the file has to be writable: pinning a
-    read-only copy there makes the write fail and drops the CLI onto its defaults."""
+def _agy_read_settings_source() -> tuple[str, list[str]]:
+    """Read the shipped deny list and parse the rules agy must honour."""
     import json as _json
-    import os
-    import tempfile
-    target = os.path.join(_agy_state(), "settings.json")
     try:
         with open(_AGY_SETTINGS_SOURCE, encoding="utf-8") as fh:
             source = fh.read()
@@ -278,6 +293,17 @@ def _agy_install_settings() -> list[str]:
         raise NonRetryableLLMError(
             f"Antigravity deny list is missing at {_AGY_SETTINGS_SOURCE} ({e}); "
             "the agent would run unconstrained, so the call is refused")
+    return source, list(_json.loads(source).get("permissions", {}).get("deny", []))
+
+
+def _agy_install_settings() -> list[str]:
+    """Put the shipped deny list where agy reads it, and answer with the rules it must honour.
+    agy rewrites settings.json as it starts, so the file has to be writable: pinning a
+    read-only copy there makes the write fail and drops the CLI onto its defaults."""
+    import os
+    import tempfile
+    target = os.path.join(_agy_state(), "settings.json")
+    source, rules = _agy_read_settings_source()
     os.makedirs(os.path.dirname(target), exist_ok=True)
     try:
         current = open(target, encoding="utf-8").read()
@@ -293,7 +319,7 @@ def _agy_install_settings() -> list[str]:
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
-    return list(_json.loads(source).get("permissions", {}).get("deny", []))
+    return rules
 
 
 def _agy_assert_denied(log_path: str, rules: list[str]) -> None:
@@ -344,7 +370,8 @@ async def _call_antigravity_cli(prompt: str, system: str, model: str, max_tokens
     the file tools."""
     # like ANTHROPIC_API_KEY for claude_code: the plan pays, never a key that happens to be set
     env = _safe_env()
-    login_hint = _AGY_LOGIN_HINT
+    session_settings = _agy_use_session_settings()
+    login_hint = "run `agy` and sign in" if session_settings else _AGY_LOGIN_HINT
     # MT-15: a member with its own models section runs agy with its own HOME, so the login and
     # the state dir (deny list, transcripts) are its own; owner and 'inherit' keep HOME.
     account = _own_login_account()
@@ -354,16 +381,20 @@ async def _call_antigravity_cli(prompt: str, system: str, model: str, max_tokens
         home = agy_home(account)
         os.makedirs(home, exist_ok=True)
         env["HOME"] = home
+        if os.name == "nt":
+            env["USERPROFILE"] = home
         state_token = _agy_state_override.set(agy_state_dir(account))
-        login_hint = f"run `docker compose run --rm -it -e HOME={home} antigravity-runner agy` and sign in"
+        login_hint = (f"run `HOME={home} agy` and sign in" if session_settings
+                      else f"run `docker compose run --rm -it -e HOME={home} antigravity-runner agy` and sign in")
     try:
-        return await _agy_run(prompt, system, model, env, login_hint)
+        return await _agy_run(prompt, system, model, env, login_hint, session_settings=session_settings)
     finally:
         if state_token is not None:
             _agy_state_override.reset(state_token)
 
 
-async def _agy_run(prompt: str, system: str, model: str, env: dict, login_hint: str) -> dict:
+async def _agy_run(prompt: str, system: str, model: str, env: dict, login_hint: str,
+                   *, session_settings: bool = False) -> dict:
     """One agy call with `env` (see _call_antigravity_cli); the state dir is `_agy_state()`."""
     import json as _json
     import tempfile
@@ -372,7 +403,10 @@ async def _agy_run(prompt: str, system: str, model: str, env: dict, login_hint: 
                            "message": {"role": "user",
                                        "content": f"{_AGY_NO_TOOLS}\n\n{system}\n\n{prompt}"}})
 
-    denied = _agy_install_settings()
+    if session_settings:
+        _, denied = _agy_read_settings_source()
+    else:
+        denied = _agy_install_settings()
     stdout = b""
     try:
         async with _agy_gate:
@@ -381,8 +415,10 @@ async def _agy_run(prompt: str, system: str, model: str, env: dict, login_hint: 
                 # call is checked against, and ~16 KB per call has no business surviving.
                 log_path = os.path.join(workdir, "cli.log")
                 # `-p` always swallows the next token, so it goes last with an attached empty value.
-                cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json",
-                       "--print-timeout", f"{int(AGY_TIMEOUT)}s", "--log-file", log_path]
+                cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json"]
+                if session_settings:
+                    cmd.extend(["--settings", _AGY_SETTINGS_SOURCE, "--disable-slash-commands"])
+                cmd.extend(["--print-timeout", f"{int(AGY_TIMEOUT)}s", "--log-file", log_path])
                 if model:
                     cmd.extend(["--model", model])
                 cmd.append("-p=")
@@ -456,3 +492,23 @@ async def execute(provider, prompt, system, model, max_tokens, *, account_id=Non
         # Deletion may occur while the CLI is completing. Never leave recreated state.
         if home is not None and deletion_marker(home).exists():
             shutil.rmtree(home, ignore_errors=True)
+
+
+async def list_models(provider: str) -> list[dict]:
+    """Return the live model catalog from a subscription CLI when supported."""
+    if provider != "antigravity_cli":
+        raise NonRetryableLLMError(f"Live model listing is not supported for {provider}")
+    rc, stdout, stderr = await _run_cli(["agy", "models"], b"", env=_safe_env(), timeout=30)
+    if rc != 0:
+        err_lines = stderr.decode(errors="replace").strip().splitlines()
+        reason = err_lines[-1] if err_lines else "no output"
+        raise RuntimeError(f"agy models failed (rc={rc}): {reason}")
+    models = []
+    for line in stdout.decode(errors="replace").splitlines():
+        if "\t" not in line:
+            continue
+        mid, _, name = line.partition("\t")
+        mid = mid.strip()
+        if mid:
+            models.append({"id": mid, "name": name.strip() or mid})
+    return models

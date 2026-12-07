@@ -7,6 +7,7 @@ manual run of one search (_run_search_by_id) or company feeds only the caller's 
 import asyncio
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -67,6 +68,40 @@ def search_timeout_minutes() -> int:
         return max(1, int(os.getenv("JN_SEARCH_TIMEOUT_MINUTES") or 360))
     except ValueError:
         return 360
+
+
+def linkedin_pacing_seconds() -> float:
+    """Minimum pause between consecutive LinkedIn-enabled JobSpy targets in run_all()."""
+    try:
+        return max(0.0, float(os.getenv("JN_LINKEDIN_PACING_SECONDS") or 10.0))
+    except ValueError:
+        return 10.0
+
+
+def linkedin_429_cooldown_seconds() -> float:
+    """Cooldown before the next LinkedIn-enabled JobSpy target after a LinkedIn 429."""
+    try:
+        return max(0.0, float(os.getenv("JN_LINKEDIN_429_COOLDOWN_SECONDS") or 30.0))
+    except ValueError:
+        return 30.0
+
+
+def _target_uses_linkedin(target) -> bool:
+    """True when a grouped search target queries LinkedIn via JobSpy."""
+    for s in getattr(target, "subscribers", None) or ():
+        if getattr(s, "search_mode", None) == "keyword":
+            sources = [str(x).lower() for x in (getattr(s, "sources", None) or [])]
+            if "linkedin" in sources:
+                return True
+    return False
+
+
+def _breakdown_has_linkedin_429(breakdown) -> bool:
+    """True when a run's source_breakdown recorded a LinkedIn 429."""
+    if not isinstance(breakdown, dict):
+        return False
+    entry = breakdown.get("linkedin")
+    return isinstance(entry, dict) and str(entry.get("error") or "") == "429"
 
 
 # ── Per-company dispatch ────────────────────────────────────────────────────
@@ -345,6 +380,8 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
         sweep_accounts = []
 
         now = datetime.now(timezone.utc)
+        last_linkedin_done = None
+        linkedin_429_streak = 0
         from backend.scraper.sources.company_pages import _row_still_there
         for target in targets:
             # T5-01: drop subscribers deleted since the load before reading their attributes.
@@ -361,12 +398,29 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
                         logger.info(f"Search '{search.name}' skipped — next run in {interval - elapsed:.0f}m")
                     continue
 
+            uses_linkedin = _target_uses_linkedin(target)
+            if uses_linkedin and last_linkedin_done is not None:
+                if linkedin_429_streak > 0:
+                    cooldown = linkedin_429_cooldown_seconds()
+                    needed = min(cooldown * linkedin_429_streak, cooldown * 2)
+                else:
+                    needed = linkedin_pacing_seconds()
+                wait = needed - (time.monotonic() - last_linkedin_done)
+                if wait > 0:
+                    logger.info(
+                        f"Pacing LinkedIn JobSpy target by {wait:.1f}s "
+                        f"(429 streak={linkedin_429_streak})"
+                    )
+                    await asyncio.sleep(wait)
+
             run_id = uuid.uuid4()
             # Every shareable target gets a SharedFetch, even with one subscriber, so a later
             # run (another account's Run all, the scheduled scrape) can reuse it; per-account
             # modes (own session, paid Apify) keep calling their source directly.
             shared = (shared_fetch_for(target.key, search_fetch_params(target.subscribers))
                       if reusable_key(target.key) else None)
+            target_ran = False
+            target_hit_linkedin_429 = False
             for search in target.subscribers:
                 sid, sname, account = ident[id(search)]
                 # QA F10 / R1-05: each subscriber works in a fresh session of its own
@@ -390,9 +444,12 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
                             logger.exception(f"Search '{sname}' failed: {e}")
                             result = {"jobs_found": 0, "new_jobs": 0, "error": str(e), "duration": 0}
 
+                        target_ran = True
                         auto_depth = search.auto_scoring_depth
                         _record_search_log(sdb, search, result, run_id=run_id, started_at=now)
                         breakdown = result.get("source_breakdown") or None
+                        if _breakdown_has_linkedin_429(breakdown):
+                            target_hit_linkedin_429 = True
                         if source_errors(breakdown):
                             logger.warning(
                                 f"Search '{sname}': {describe_source_errors(breakdown)}"
@@ -426,6 +483,9 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
                         logger.exception(f"Search '{sname}' ingest failed, others continue: {e}")
                         errors.append({"account": account, "where": f"search {sname}",
                                        "error": f"{type(e).__name__}: {e}"})
+            if uses_linkedin and target_ran:
+                last_linkedin_done = time.monotonic()
+                linkedin_429_streak = (linkedin_429_streak + 1) if target_hit_linkedin_429 else 0
             # End the batch session's read transaction and expire its rows, so the next
             # target's due/deleted checks read fresh values.
             db.commit()

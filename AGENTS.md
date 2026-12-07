@@ -33,11 +33,11 @@ Ports: Caddy `80`/`443`, backend `127.0.0.1:8000`, db `127.0.0.1:5432`; the fron
 ### This machine: native run, no Docker
 
 Docker is not installed here. The stack runs natively instead — PostgreSQL 16 as the Windows
-service `postgresql-x64-16`, the backend from `.venv`, Vite for the frontend. Both give hot reload,
-unlike the Docker path.
+service `postgresql-x64-16`, the backend from `.venv`, Vite for the frontend (HMR). Use `.\dev.ps1`
+(PowerShell) as the primary launcher on this machine (`dev.sh` is the bash equivalent).
 
-```bash
-bash dev.sh        # Postgres check + uvicorn :8000 + Vite :5173; Ctrl+C stops both
+```powershell
+.\dev.ps1          # Postgres check + agy runner :8001 + uvicorn :8000 + Vite :5173; Ctrl+C stops all
 ```
 
 Ctrl+C stops both; if one dies on its own the other keeps running, so a backend restart does not
@@ -114,7 +114,7 @@ example.
 
 - Docker is not installed on this machine, so everything above that goes through `docker compose`
   fails: `tests/tools/fe-test.sh`, `tests/tools/gate.sh` and `tests/e2e/run.sh` hardcode
-  `C:\Program Files\Docker\Docker\resources\bin\docker.exe`. Use `bash dev.sh` and the `.venv`
+  `C:\Program Files\Docker\Docker\resources\bin\docker.exe`. Use `.\dev.ps1` and the `.venv`
   instead (see "This machine" above); only the e2e suite genuinely needs the containers.
   Host `python3.13` runs the backend, but `.venv` must be used — the Hermes `python` is 3.14 and has
   none of the pinned deps.
@@ -137,10 +137,10 @@ example.
   `PYTEST_CURRENT_TEST` to the node id, and that parametrized id is ~1000 tabs — past the Windows
   32,767-character environment-variable limit (Ubuntu CI passes). Everything else in the suite is
   green; a run ends `1 failed, 2 errors` (same test) and that is the expected baseline here.
-- **`uvicorn --reload` does not reliably pick up backend edits on this machine.** Twice a change
-  looked absent (a stale provider list, then a stale output cap). After editing anything under
-  `backend/`, verify the behaviour, and if it looks unchanged kill the backend and run `bash dev.sh`
-  again rather than trusting the reloader.
+- **Do not pass `--reload` to `uvicorn` on Windows.** On Windows, `uvicorn --reload` switches to
+  `WindowsSelectorEventLoopPolicy`, which lacks `asyncio.create_subprocess_exec` and breaks
+  Playwright (PDF export, scraping) with `NotImplementedError`. Both `dev.ps1` and `dev.sh` omit
+  `--reload`, so restart `.\dev.ps1` after editing `backend/`.
 - One frontend test fails for a locale reason: `settingsAccounts.test.jsx › countsLine` expects
   `1,204` but the Indonesian regional setting renders `1.204`. `TZ`/`LANG` in the shell do not
   override Node's ICU default on Windows; CI passes with an en-US locale.

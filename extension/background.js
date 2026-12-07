@@ -6,8 +6,10 @@
 // dashboard itself opens and nothing else: sub_frame only, and only when the
 // request's initiator is the dashboard's host (serverUrl). A top-level page, or
 // a frame opened by any other site, keeps its headers.
-function dashboardHost(serverUrl) {
-  try { return new URL(serverUrl || 'http://localhost').hostname.toLowerCase() } catch { return 'localhost' }
+function dashboardHosts(serverUrl) {
+  let host = 'localhost';
+  try { host = new URL(serverUrl || 'http://localhost').hostname.toLowerCase(); } catch {}
+  return (host === 'localhost' || host === '127.0.0.1') ? ['localhost', '127.0.0.1'] : [host];
 }
 
 let frameRulesQueue = Promise.resolve();
@@ -15,7 +17,7 @@ let frameRulesQueue = Promise.resolve();
 function setupFrameRules() {
   frameRulesQueue = frameRulesQueue.then(() => new Promise((resolve) => {
     chrome.storage.sync.get(['serverUrl', 'previewUnblock'], (settings) => {
-      const host = dashboardHost(settings.serverUrl);
+      const hosts = dashboardHosts(settings.serverUrl);
       const DNR = chrome.declarativeNetRequest;
       // popup toggle "Posting preview": off removes the rules entirely
       if (settings.previewUnblock === false) {
@@ -32,9 +34,9 @@ function setupFrameRules() {
       const condition = {
         urlFilter: "*",
         resourceTypes: [DNR.ResourceType.SUB_FRAME],
-        initiatorDomains: [host],
+        initiatorDomains: hosts,
         // never the dashboard's own responses: its cached-page reader is sandboxed by a CSP header
-        excludedRequestDomains: [host],
+        excludedRequestDomains: hosts,
       };
       DNR.updateSessionRules({
         removeRuleIds: [1, 2],
@@ -68,7 +70,7 @@ function setupFrameRules() {
         if (chrome.runtime.lastError) {
           console.error('Failed to add rules:', chrome.runtime.lastError.message || chrome.runtime.lastError);
         } else {
-          console.log('Frame header rules installed for frames opened by', host);
+          console.log('Frame header rules installed for frames opened by', hosts.join(', '));
         }
         resolve();
       });
@@ -94,26 +96,75 @@ chrome.storage.onChanged.addListener((changes, area) => {
 // Also run immediately in case service worker restarts
 setupFrameRules();
 
-// --- LinkedIn Capture ---
+// --- LinkedIn & GulfTalent Capture ---
 
 const capturedIds = new Set();
+const gulftalentJobs = new Map(); // canonicalUrl -> { url, title, company, location, description }
 
 // Restore from session storage on service worker restart
-chrome.storage.session.get('linkedinCapturedIds', (data) => {
+chrome.storage.session.get(['linkedinCapturedIds', 'gulftalentCapturedJobs'], (data) => {
   if (data.linkedinCapturedIds) {
     for (const id of data.linkedinCapturedIds) capturedIds.add(id);
-    updateBadge();
   }
+  if (Array.isArray(data.gulftalentCapturedJobs)) {
+    for (const j of data.gulftalentCapturedJobs) {
+      if (j && j.url) gulftalentJobs.set(j.url, j);
+    }
+  }
+  updateBadge();
 });
 
 function updateBadge() {
-  const count = capturedIds.size;
+  const count = capturedIds.size + gulftalentJobs.size;
   chrome.action.setBadgeText({ text: count > 0 ? String(count) : '' });
   chrome.action.setBadgeBackgroundColor({ color: '#3B82F6' });
 }
 
 function backupToSession() {
-  chrome.storage.session.set({ linkedinCapturedIds: Array.from(capturedIds) });
+  chrome.storage.session.set({
+    linkedinCapturedIds: Array.from(capturedIds),
+    gulftalentCapturedJobs: Array.from(gulftalentJobs.values()),
+  });
+}
+
+function mergeGulftalentJob(j) {
+  if (!j || !j.url || !j.title) return;
+  const prev = gulftalentJobs.get(j.url);
+  if (!prev) {
+    gulftalentJobs.set(j.url, {
+      url: j.url,
+      title: j.title,
+      company: j.company || '',
+      location: j.location || '',
+      description: j.description || '',
+    });
+    return;
+  }
+  gulftalentJobs.set(j.url, {
+    url: prev.url,
+    title: j.title && j.title.length > prev.title.length && !prev.description ? j.title : prev.title,
+    company: prev.company || j.company || '',
+    location: (j.location && j.location.length > (prev.location || '').length) ? j.location : (prev.location || ''),
+    description: (j.description && j.description.length > (prev.description || '').length) ? j.description : (prev.description || ''),
+  });
+}
+
+async function enrichGulftalentViaTab(urls) {
+  if (!urls.length) return;
+  try {
+    const tabs = await chrome.tabs.query({ url: ['https://www.gulftalent.com/*', 'https://gulftalent.com/*'] });
+    const tab = tabs.find(t => t.active) || tabs[0];
+    if (!tab || !tab.id) return;
+    const resp = await new Promise((resolve) => {
+      chrome.tabs.sendMessage(tab.id, { type: 'gulftalent_enrich', urls }, (r) => {
+        if (chrome.runtime.lastError) resolve(null);
+        else resolve(r);
+      });
+    });
+    if (resp && Array.isArray(resp.jobs)) {
+      for (const j of resp.jobs) mergeGulftalentJob(j);
+    }
+  } catch (_) { /* best-effort enrichment */ }
 }
 
 // MT-18 / QA F1: the account every backend call acts for. Chosen (and PIN-checked) in the
@@ -205,6 +256,91 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     capturedIds.clear();
     updateBadge();
     backupToSession();
+    sendResponse({ ok: true });
+    return;
+  }
+
+  // --- GulfTalent Capture ---
+
+  if (msg.type === 'gulftalent_jobs') {
+    if (Array.isArray(msg.jobs)) {
+      for (const j of msg.jobs) mergeGulftalentJob(j);
+      updateBadge();
+      backupToSession();
+      chrome.runtime.sendMessage({ type: 'gulftalent_count_update', count: gulftalentJobs.size }).catch(() => {});
+    }
+    sendResponse({ count: gulftalentJobs.size });
+    return;
+  }
+
+  if (msg.type === 'gulftalent_get_count') {
+    sendResponse({ count: gulftalentJobs.size });
+    return;
+  }
+
+  if (msg.type === 'gulftalent_send') {
+    if (gulftalentJobs.size === 0) {
+      sendResponse({ error: 'No GulfTalent jobs to send' });
+      return;
+    }
+
+    chrome.storage.sync.get(['serverUrl', 'apiKey'], async (settings) => {
+      const serverUrl = settings.serverUrl || 'http://localhost';
+      const apiKey = settings.apiKey || '';
+
+      try {
+        // Best-effort same-origin detail enrichment for cards missing a description
+        const missingUrls = Array.from(gulftalentJobs.values())
+          .filter(j => !j.description || j.description.length < 80)
+          .map(j => j.url);
+        if (missingUrls.length > 0) {
+          await enrichGulftalentViaTab(missingUrls);
+        }
+
+        const payloadJobs = Array.from(gulftalentJobs.values());
+        const headers = { 'Content-Type': 'application/json' };
+        if (apiKey) headers['X-API-Key'] = apiKey;
+        await addAccountHeader(headers);
+
+        const resp = await fetch(`${serverUrl}/api/jobs/gulftalent-import`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ jobs: payloadJobs }),
+        });
+
+        if (!resp.ok) {
+          await noteAccountGone(resp);
+          sendResponse({ error: `Server error: ${resp.status}` });
+          return;
+        }
+
+        const result = await resp.json();
+        gulftalentJobs.clear();
+        updateBadge();
+        backupToSession();
+        chrome.tabs.query({ url: ['https://www.gulftalent.com/*', 'https://gulftalent.com/*'] }, (tabs) => {
+          for (const t of tabs || []) {
+            if (t.id) chrome.tabs.sendMessage(t.id, { type: 'gulftalent_clear_jobs' }, () => { void chrome.runtime.lastError; });
+          }
+        });
+        sendResponse(result);
+      } catch (e) {
+        sendResponse({ error: e.message });
+      }
+    });
+
+    return true; // Async response
+  }
+
+  if (msg.type === 'gulftalent_clear') {
+    gulftalentJobs.clear();
+    updateBadge();
+    backupToSession();
+    chrome.tabs.query({ url: ['https://www.gulftalent.com/*', 'https://gulftalent.com/*'] }, (tabs) => {
+      for (const t of tabs || []) {
+        if (t.id) chrome.tabs.sendMessage(t.id, { type: 'gulftalent_clear_jobs' }, () => { void chrome.runtime.lastError; });
+      }
+    });
     sendResponse({ ok: true });
     return;
   }

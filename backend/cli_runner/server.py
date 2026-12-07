@@ -54,6 +54,22 @@ def create_app(provider=None):
         return {"management_version": 1, "protocol": PROTOCOL_VERSION,
                 "provider": provider, "active_requests": app.state.active_requests}
 
+    @app.get("/v1/models")
+    async def models():
+        if provider not in SERVICES:
+            return failure(503, "non_retryable", "Runner provider is not configured")
+        try:
+            items = await runtime.list_models(provider)
+            return {"protocol": PROTOCOL_VERSION, "models": items}
+        except CLITimeoutError as exc:
+            return failure(504, "timeout", str(exc))
+        except NonRetryableLLMError as exc:
+            return failure(422, "non_retryable", str(exc))
+        except RuntimeError as exc:
+            return failure(502, "retryable", str(exc))
+        except Exception:
+            return failure(500, "non_retryable", "Runner model listing failed")
+
     @app.post("/v1/complete")
     async def complete(body: Completion):
         if provider not in SERVICES:

@@ -16,7 +16,7 @@ from backend.models.db import DEFAULT_COVER_LETTER_TEMPLATE, get_db, CoverLetter
 from backend.accounts.settings import get_setting
 from backend.api._input import str_field, uuid_filter
 from backend.job_monitor import launch_background, JobAlreadyRunningError
-from backend.api.routes_resumes import _content_disposition, _header_name, _render_pdf, _rewrite_urls_with_tracers, _resolve_tailoring_jd  # shared with resumes
+from backend.api.routes_resumes import _content_disposition, _document_download_name, _header_name, _render_pdf, _rewrite_urls_with_tracers, _resolve_tailoring_jd  # shared with resumes
 from backend.scraper._shared.link_kinds import job_link
 
 logger = logging.getLogger("jobnavigator.cover_letters")
@@ -323,33 +323,26 @@ async def export_pdf(cl_id: str, db: Session = Depends(get_db)):
             margin={"top": "0", "right": "0", "bottom": "0", "left": "0"},
         )
     except Exception as e:
-        logger.error(f"Cover-letter PDF generation failed: {e}")
-        raise HTTPException(500, f"PDF generation failed: {str(e)}")
+        err = str(e) or type(e).__name__
+        logger.error(f"Cover-letter PDF generation failed: {err}")
+        raise HTTPException(500, f"PDF generation failed: {err}")
 
-    # Filename: {Name}_{Type}_CoverLetter_{number}.pdf
-    header_name = (_header_name(cl.json_data) or "CoverLetter").replace(" ", "")
-    def _safe(text: str) -> str:
-        """Letters (any script), digits, `-` and `_`; no spaces or punctuation that muddles a download filename."""
-        out = "".join(c for c in (text or "") if c.isalnum() or c in " -_").strip()
-        return out.replace(" ", "")
-
-    number = ""
-    label = _safe(cl.name) or "Cover"
-    if cl.job_id:
-        job = db.query(Job).filter(Job.id == cl.job_id).first()
-        if job:
-            if job.short_id:
-                number = f"_{job.short_id}"
-            label = _safe(job.company) or label
-    # An ASCII filename= for old clients plus filename*=UTF-8'' so José or Дана keeps its name
-    # (the same header the résumé downloads send).
-    stem = f"{header_name}_{label}_CoverLetter{number}"
+    # Filename: {FirstName}_CoverLetter_{Company} (same rules as _resume_download_name).
+    stem = _cover_letter_download_name(db, cl)
 
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": _content_disposition(stem, "pdf")},
     )
+
+
+def _cover_letter_download_name(db: Session, cl: CoverLetter) -> str:
+    """A download's filename without the extension:
+    {FirstName}_CoverLetter_{Company} (or {FirstName}_CoverLetter when unlinked).
+    When the account has multiple cover letters for the same company, subsequent
+    ones get _1, _2, …"""
+    return _document_download_name(db, cl, CoverLetter, "CoverLetter")
 
 
 # ── AI generation ─────────────────────────────────────────────────────────────

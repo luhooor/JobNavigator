@@ -60,7 +60,7 @@ const PROVIDERS = [
 ]
 const PROVIDER_LABEL = Object.fromEntries(PROVIDERS)
 // providers whose catalog /api/llm/models can search live
-const SEARCHABLE = ['openrouter', 'openai', 'claude_api', 'claude_code', 'opencode_go', 'custom']
+const SEARCHABLE = ['openrouter', 'openai', 'claude_api', 'claude_code', 'antigravity_cli', 'opencode_go', 'custom']
 // providers that need no key
 const KEYLESS = ['claude_code', 'codex_cli', 'antigravity_cli', 'ollama', 'lmstudio', '']
 // One API key per provider (backend accounts/settings.py PROVIDER_KEY_SETTINGS): every slot on a

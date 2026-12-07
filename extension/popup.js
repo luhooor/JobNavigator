@@ -30,7 +30,7 @@ const COMPANY_DOMAINS = {
   'ubs.com': 'UBS', 'robinhood.com': 'Robinhood', 'affirm.com': 'Affirm', 'kraken.com': 'Kraken',
   'chime.com': 'Chime', 'ramp.com': 'Ramp', 'brex.com': 'Brex', 'rippling.com': 'Rippling',
   'greenhouse.io': '', 'lever.co': '', 'myworkdayjobs.com': '', 'taleo.net': '', 'icims.com': '',
-  'eightfold.ai': '', 'linkedin.com': '', 'indeed.com': '', 'ziprecruiter.com': '',
+  'eightfold.ai': '', 'linkedin.com': '', 'indeed.com': '', 'ziprecruiter.com': '', 'gulftalent.com': '',
 };
 function detectCompany(url) {
   try {
@@ -87,12 +87,21 @@ function _extractTitleFn() {
   const skip = /^(careers|jobs|job search|open positions|work with|join)\b/i;
   const clean = (t) => t.trim().split('\n')[0].trim().substring(0, 200);
   const good = (t) => { t = (t || '').trim(); return t.length > 3 && !skip.test(t); };
-  try {
+  const findJobLd = () => {
+    const out = [];
+    const visit = (n) => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(visit); return; }
+      const t = n['@type'];
+      if (t === 'JobPosting' || (Array.isArray(t) && t.includes('JobPosting'))) out.push(n);
+      if (Array.isArray(n['@graph'])) n['@graph'].forEach(visit);
+    };
     for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
-      const d = JSON.parse(s.textContent);
-      if (d['@type'] === 'JobPosting' && d.title) return clean(d.title);
+      try { visit(JSON.parse(s.textContent)); } catch {}
     }
-  } catch {}
+    return out;
+  };
+  for (const d of findJobLd()) { if (d.title && good(d.title)) return clean(d.title); }
   const sels = ['h1.job-title', 'h1.posting-headline', '.job-title h1', 'h1[data-job-title]',
     '.top-card-layout__title', 'h2[class*="position-title"]', '[class*="position-title"]', 'h1.t-24',
     '.jobsearch-JobInfoHeader-title', '.job-details h1', '.job-header h1', '.job-info h1',
@@ -104,13 +113,90 @@ function _extractTitleFn() {
   const t = document.title.split(' - ')[0].split(' | ')[0].trim();
   return good(t) ? t : document.title;
 }
+function _extractCompanyFn() {
+  const clean = (t) => (t || '').replace(/\s+/g, ' ').trim().substring(0, 180);
+  const visit = (n) => {
+    if (!n || typeof n !== 'object') return '';
+    if (Array.isArray(n)) { for (const x of n) { const r = visit(x); if (r) return r; } return ''; }
+    const t = n['@type'];
+    if ((t === 'JobPosting' || (Array.isArray(t) && t.includes('JobPosting'))) && n.hiringOrganization) {
+      const org = n.hiringOrganization;
+      const name = clean(typeof org === 'string' ? org : org.name);
+      if (name) return name;
+    }
+    if (Array.isArray(n['@graph'])) return visit(n['@graph']);
+    return '';
+  };
+  for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+    try { const r = visit(JSON.parse(s.textContent)); if (r) return r; } catch {}
+  }
+  const sels = ['[itemprop="hiringOrganization"] [itemprop="name"]', '[itemprop="hiringOrganization"]',
+    'a[href*="/companies/"]', 'a[href*="/company/"]', '.company-name', '.employer-name',
+    '[class*="company-name"]', '[class*="companyName"]', '.topcard__org-name-link'];
+  for (const sel of sels) {
+    const el = document.querySelector(sel);
+    const txt = clean(el && el.textContent);
+    if (txt && txt.length > 1 && !/^(gulftalent|linkedin|indeed|ziprecruiter)$/i.test(txt)) return txt;
+  }
+  return '';
+}
+function _extractLocationFn() {
+  const clean = (t) => (t || '').replace(/\s+/g, ' ').trim().substring(0, 180);
+  const fmt = (loc) => {
+    if (!loc) return '';
+    const arr = Array.isArray(loc) ? loc : [loc];
+    const parts = [];
+    for (const item of arr) {
+      if (typeof item === 'string') { parts.push(item); continue; }
+      const a = item && (item.address || item);
+      if (!a) continue;
+      if (typeof a === 'string') { parts.push(a); continue; }
+      const segs = [a.addressLocality, a.addressRegion, a.addressCountry]
+        .map(v => (typeof v === 'object' && v ? v.name : v)).filter(Boolean);
+      if (segs.length) parts.push(segs.join(', '));
+    }
+    return clean(parts.join(' / '));
+  };
+  const visit = (n) => {
+    if (!n || typeof n !== 'object') return '';
+    if (Array.isArray(n)) { for (const x of n) { const r = visit(x); if (r) return r; } return ''; }
+    const t = n['@type'];
+    if ((t === 'JobPosting' || (Array.isArray(t) && t.includes('JobPosting'))) && n.jobLocation) {
+      const loc = fmt(n.jobLocation);
+      if (loc) return loc;
+    }
+    if (Array.isArray(n['@graph'])) return visit(n['@graph']);
+    return '';
+  };
+  for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+    try { const r = visit(JSON.parse(s.textContent)); if (r) return r; } catch {}
+  }
+  const sels = ['[itemprop="jobLocation"]', '.job-location', '[class*="job-location"]'];
+  for (const sel of sels) {
+    const el = document.querySelector(sel);
+    const txt = clean(el && el.textContent);
+    if (txt && txt.length >= 2 && txt.length <= 120) return txt;
+  }
+  return '';
+}
 function _extractDescFn() {
-  const sels = ['[class*="jobs-description-content__text"]', '[class*="job-description"]', '[class*="jobDescription"]',
+  const sels = ['[itemprop="description"]', '[class*="jobs-description-content__text"]', '[class*="job-description"]', '[class*="jobDescription"]',
     '[class*="job_description"]', '[data-automation-id="jobPostingDescription"]', '.posting-page .content',
     '.job-details', '.description', 'article', '[role="article"]', 'main'];
   for (const sel of sels) { const el = document.querySelector(sel); if (el && el.innerText.trim().length > 100) return el.innerText.trim().substring(0, 15000); }
+  const visit = (n) => {
+    if (!n || typeof n !== 'object') return '';
+    if (Array.isArray(n)) { for (const x of n) { const r = visit(x); if (r) return r; } return ''; }
+    const t = n['@type'];
+    if ((t === 'JobPosting' || (Array.isArray(t) && t.includes('JobPosting'))) && n.description) {
+      const div = document.createElement('div'); div.innerHTML = n.description;
+      return div.innerText.trim().substring(0, 15000);
+    }
+    if (Array.isArray(n['@graph'])) return visit(n['@graph']);
+    return '';
+  };
   for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
-    try { const d = JSON.parse(s.textContent); if (d['@type'] === 'JobPosting' && d.description) { const div = document.createElement('div'); div.innerHTML = d.description; return div.innerText.trim().substring(0, 15000); } } catch {}
+    try { const r = visit(JSON.parse(s.textContent)); if (r) return r; } catch {}
   }
   return '';
 }
@@ -119,9 +205,10 @@ function _extractDescFn() {
 const state = {
   screen: 'capture', url: '', host: '', path: '',
   send: 'idle', applied: 'idle', lastError: '', filterReason: '',
-  li: false, af: false, atsMode: 'off', len: 250, captured: 0,
+  li: false, gt: true, af: false, atsMode: 'off', len: 250, captured: 0, gtCaptured: 0,
+  gtSending: false, gtStatus: '',
   theme: 'system',
-  liInfo: false, afInfo: false, charsOpen: false, urlOpen: false,
+  liInfo: false, gtInfo: false, afInfo: false, charsOpen: false, urlOpen: false,
   serverUrl: 'http://localhost', apiKey: '',
   // MT-18 / QA F1: target account. The signed API token the server issued for it (after its
   // PIN, when it has one) lives in chrome.storage.local with the id the row shows (per
@@ -310,11 +397,29 @@ function render() {
   $('liCount').classList.toggle('hide', state.captured > 0);
   $('liCount').textContent = `${state.captured} jobs`;
 
+  // captured strip + GulfTalent count
+  const showGtStrip = state.gtCaptured > 0 || state.gtSending || !!state.gtStatus;
+  $('gtCapturedStrip').classList.toggle('hide', !showGtStrip);
+  if (state.gtSending) {
+    $('gtStripTx').textContent = `Enriching & sending ${state.gtCaptured} GulfTalent jobs…`;
+    $('gtStripCta').classList.add('hide');
+  } else if (state.gtStatus) {
+    $('gtStripTx').textContent = state.gtStatus;
+    $('gtStripCta').classList.add('hide');
+  } else {
+    $('gtStripTx').innerHTML = `<b id="gtCapturedCount">${state.gtCaptured}</b> jobs captured from GulfTalent`;
+    $('gtStripCta').classList.remove('hide');
+  }
+  $('gtCount').classList.toggle('hide', state.gtCaptured > 0);
+  $('gtCount').textContent = `${state.gtCaptured} jobs`;
+
   // toggles
   $('liToggle').dataset.on = String(state.li);
+  $('gtToggle').dataset.on = String(state.gt);
   $('afToggle').dataset.on = String(state.af);
   $('pvToggle').dataset.on = String(state.pv);
   $('liInfoCard').classList.toggle('hide', !state.liInfo);
+  $('gtInfoCard').classList.toggle('hide', !state.gtInfo);
   $('afInfoCard').classList.toggle('hide', !state.afInfo);
   $('pvInfoCard').classList.toggle('hide', !state.pvInfo);
 
@@ -337,15 +442,21 @@ async function doSend() {
   const title = $('title').value.trim(), company = $('company').value.trim(), url = state.url.trim();
   if (!title || !company || !url) return;
   state.errHint = ''; state.send = 'sending'; render();
-  let description = '';
+  let description = '', location = '';
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab) { const [r] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: _extractDescFn }); if (r && r.result) description = r.result; }
+    if (tab) {
+      const [r] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: _extractDescFn });
+      if (r && r.result) description = r.result;
+      const [lr] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: _extractLocationFn });
+      if (lr && lr.result) location = lr.result;
+    }
   } catch {}
   try {
+    const source = hostMatches(url, 'gulftalent.com') ? 'gulftalent_extension' : 'extension';
     const resp = await fetch(`${state.serverUrl}/api/jobs/save-from-extension`, {
       method: 'POST', headers: apiHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ title, company, url, description }),
+      body: JSON.stringify({ title, company, url, description, location, source }),
     });
     if (!resp.ok) { await noteIfAccountGone(resp); throw new Error(String(resp.status)); }
     // OPEN-12: a 200 does not mean it reached the feed — the Extension search's
@@ -403,8 +514,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   loadAccounts();   // fills the "Saves to" row (settings) when the server has 2+ accounts
 
   // storage-backed feature state
-  const st = await chrome.storage.sync.get(['linkedinCapture', 'autofillEnabled', 'autofillDefaultLength', 'structuredAutofillEnabled', 'structuredAutofillTrigger', 'theme', 'previewUnblock']);
+  const st = await chrome.storage.sync.get(['linkedinCapture', 'gulftalentCapture', 'autofillEnabled', 'autofillDefaultLength', 'structuredAutofillEnabled', 'structuredAutofillTrigger', 'theme', 'previewUnblock']);
   state.li = !!st.linkedinCapture;
+  state.gt = st.gulftalentCapture !== false;
   state.af = !!st.autofillEnabled;
   state.pv = st.previewUnblock !== false;   // on until switched off
   state.len = Number(st.autofillDefaultLength) > 0 ? Number(st.autofillDefaultLength) : 250;
@@ -413,8 +525,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   applyTheme(state.theme);
   $('lenCustom').value = String(state.len);
 
-  // captured count
+  // captured counts
   chrome.runtime.sendMessage({ type: 'linkedin_get_count' }, (resp) => { if (resp && resp.count !== undefined) { state.captured = resp.count; render(); } });
+  chrome.runtime.sendMessage({ type: 'gulftalent_get_count' }, (resp) => { if (resp && resp.count !== undefined) { state.gtCaptured = resp.count; render(); } });
 
   // current tab → source + parse
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -428,6 +541,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       const [r] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: _extractTitleFn });
       if (r && r.result) $('title').value = r.result;
     } catch { if (tab.title) $('title').value = tab.title.split(' - ')[0].split(' | ')[0].trim(); }
+    if (!$('company').value.trim()) {
+      try {
+        const [cr] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: _extractCompanyFn });
+        if (cr && cr.result) $('company').value = cr.result;
+      } catch {}
+    }
   }
   render();
 
@@ -457,10 +576,37 @@ document.addEventListener('DOMContentLoaded', async () => {
     chrome.runtime.sendMessage({ type: 'linkedin_send' }, (resp) => { if (resp && !resp.error) { state.captured = 0; render(); } });
   };
 
+  // captured strip → send GulfTalent
+  $('gtCapturedStrip').onclick = () => {
+    if (state.gtSending || state.gtCaptured <= 0) return;
+    state.gtSending = true; state.gtStatus = ''; render();
+    chrome.runtime.sendMessage({ type: 'gulftalent_send' }, (resp) => {
+      state.gtSending = false;
+      if (resp && !resp.error) {
+        state.gtCaptured = 0;
+        const parts = [`${resp.new || 0} new`];
+        if (resp.duplicates) parts.push(`${resp.duplicates} dup`);
+        if (resp.filtered) parts.push(`${resp.filtered} filtered`);
+        state.gtStatus = `GulfTalent sent: ${parts.join(', ')}`;
+        render();
+        setTimeout(() => { state.gtStatus = ''; render(); }, 3500);
+      } else {
+        state.gtStatus = (resp && resp.error) || 'Failed to send GulfTalent jobs';
+        render();
+        setTimeout(() => { state.gtStatus = ''; render(); }, 3500);
+      }
+    });
+  };
+
   // footer: LinkedIn
   $('liToggle').onclick = () => { state.li = !state.li; chrome.storage.sync.set({ linkedinCapture: state.li }); render(); };
   $('liInfo').onclick = () => { state.liInfo = !state.liInfo; render(); };
   $('liClear').onclick = () => { chrome.runtime.sendMessage({ type: 'linkedin_clear' }, () => { state.captured = 0; render(); }); };
+
+  // footer: GulfTalent
+  $('gtToggle').onclick = () => { state.gt = !state.gt; chrome.storage.sync.set({ gulftalentCapture: state.gt }); render(); };
+  $('gtInfo').onclick = () => { state.gtInfo = !state.gtInfo; render(); };
+  $('gtClear').onclick = () => { chrome.runtime.sendMessage({ type: 'gulftalent_clear' }, () => { state.gtCaptured = 0; state.gtStatus = ''; render(); }); };
 
   // footer: AI-drafted
   $('afToggle').onclick = () => { state.af = !state.af; chrome.storage.sync.set({ autofillEnabled: state.af }); render(); };
@@ -519,7 +665,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   render();
 });
 
-// live LinkedIn count updates
+// live capture count updates
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type === 'linkedin_count_update') { state.captured = msg.count; render(); }
+  if (msg.type === 'gulftalent_count_update') { state.gtCaptured = msg.count; render(); }
 });

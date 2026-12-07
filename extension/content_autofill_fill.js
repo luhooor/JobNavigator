@@ -11,27 +11,30 @@
   // Build a text signature for a control from every label source we can find.
   function labelText(el) {
     const parts = [];
+    let hasExplicitLabel = false;
     if (el.id) {
       const forLbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (forLbl) parts.push(forLbl.textContent);
+      if (forLbl) { parts.push(forLbl.textContent); hasExplicitLabel = true; }
     }
-    if (el.getAttribute && el.getAttribute('aria-label')) parts.push(el.getAttribute('aria-label'));
+    if (el.getAttribute && el.getAttribute('aria-label')) { parts.push(el.getAttribute('aria-label')); hasExplicitLabel = true; }
     const alby = el.getAttribute && el.getAttribute('aria-labelledby');
-    if (alby) alby.split(/\s+/).forEach(id => { const n = document.getElementById(id); if (n) parts.push(n.textContent); });
+    if (alby) {
+      alby.split(/\s+/).forEach(id => { const n = document.getElementById(id); if (n) { parts.push(n.textContent); hasExplicitLabel = true; } });
+    }
     const anc = el.closest && el.closest('label');
-    if (anc) parts.push(anc.textContent);
+    if (anc) { parts.push(anc.textContent); hasExplicitLabel = true; }
     if (el.name) parts.push(el.name);
     if (el.id) parts.push(el.id);
     if (el.placeholder) parts.push(el.placeholder);
     const fs = el.closest && el.closest('fieldset');
-    if (fs) { const lg = fs.querySelector('legend'); if (lg) parts.push(lg.textContent); }
+    if (fs) { const lg = fs.querySelector('legend'); if (lg) { parts.push(lg.textContent); hasExplicitLabel = true; } }
     // Workday: the question sits in the enclosing formField-* container as a
     // label/legend, and the field's data-automation-id (gender/veteranStatus/
     // ethnicityDropdown/hispanicOrLatino) is itself a strong signal.
     const ff = el.closest && el.closest('[data-automation-id^="formField-"]');
     if (ff) {
       const lbl = ff.querySelector('label, legend');
-      if (lbl) parts.push(lbl.textContent);
+      if (lbl) { parts.push(lbl.textContent); hasExplicitLabel = true; }
       parts.push(ff.getAttribute('data-automation-id') || '');
     }
     if (el.getAttribute && el.getAttribute('data-automation-id')) parts.push(el.getAttribute('data-automation-id'));
@@ -42,8 +45,26 @@
     const dfp = el.closest && el.closest('[data-field-path]');
     if (dfp) {
       const q = dfp.querySelector('label:not([for]), legend, [class*="title" i], [class*="label" i], [class*="question" i], h1, h2, h3, h4');
-      if (q && q.textContent) parts.push(q.textContent);
+      if (q && q.textContent) { parts.push(q.textContent); hasExplicitLabel = true; }
       parts.push(dfp.getAttribute('data-field-path') || '');
+    }
+    // Zoho Recruit wraps each field in a custom element carrying data-zcqa
+    // (e.g. data-zcqa="rec_Last_Name", "rec_Email", "rec_Mobile", "rec_LinkedIn__s").
+    const zcqa = el.closest && el.closest('[data-zcqa]');
+    if (zcqa) parts.push(zcqa.getAttribute('data-zcqa') || '');
+    // Fallback for component-based ATS forms (Zoho Recruit, etc.) that render a
+    // sibling <label> without a `for` attribute inside a single-field wrapper.
+    if (!hasExplicitLabel) {
+      let p = el.parentElement;
+      for (let i = 0; p && i < 5 && p !== document.body && p.tagName !== 'FORM'; i++, p = p.parentElement) {
+        const inputs = p.querySelectorAll('input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]), textarea, select');
+        if (inputs.length > 1) break;
+        const lbls = Array.from(p.querySelectorAll('label:not([for])'))
+          .map(l => (l.textContent || '').replace(/\s+/g, ' ').trim())
+          .filter(t => t.length >= 2 && t.length <= 120);
+        if (lbls.length === 1) { parts.push(lbls[0]); break; }
+        if (lbls.length > 1) break;
+      }
     }
     return parts.join(' ').replace(/\s+/g, ' ').trim();
   }
@@ -356,6 +377,7 @@
   const STRUCTURED_TOGGLE_KEY = 'structuredAutofillEnabled';
   const STRUCTURED_TRIGGER_KEY = 'structuredAutofillTrigger';
   let _host = null;
+  let _enabled = false;
   let _trigger = 'click';   // set from extension storage in initStructured
   let _els = null, _undoSnapshot = null, _started = false;
 
@@ -419,6 +441,125 @@
     return fillablePlan(_cfgCache).filter(p => p.action === 'fill' || p.action === 'combobox').length;
   }
 
+  const _wait = (ms) => new Promise(res => setTimeout(res, ms));
+
+  async function selectLyteDropdown(dd, wantedList, keepScroll) {
+    if (!dd || !wantedList || !wantedList.length) return false;
+    const M = window.__autofillMatch;
+    const norm = s => (M ? M.normalizeLabel(s) : String(s || '').toLowerCase().trim());
+    const targets = wantedList.map(norm).filter(Boolean);
+    if (!targets.length) return false;
+    const btn = dd.querySelector('lyte-drop-button') || dd;
+    try { btn.click(); } catch (e) { return false; }
+    keepScroll();
+    await _wait(90);
+    const items = Array.from(document.querySelectorAll('lyte-drop-item')).filter(isVisible);
+    const hit = items.find(it => targets.includes(norm(it.textContent)));
+    if (hit) {
+      try { hit.click(); } catch (e) { return false; }
+      keepScroll();
+      await _wait(70);
+      return true;
+    }
+    try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch (e) { /* ignore */ }
+    keepScroll();
+    return false;
+  }
+
+  function _monthTargets(month) {
+    if (!month) return [];
+    const m = String(month).trim();
+    return m.length > 3 ? [m, m.slice(0, 3)] : [m];
+  }
+
+  async function fillZohoTabularSections(config, result, keepScroll) {
+    const tabs = Array.from(document.querySelectorAll('rec-tabular-component'));
+    if (!tabs.length) return;
+    const fillText = (el, val, key) => {
+      if (!el || !val) return;
+      _undoSnapshot.push({ el, kind: el.tagName === 'TEXTAREA' ? 'textarea' : 'text', value: el.value });
+      setNativeValue(el, val);
+      tintField(el);
+      result.filled.push({ el, key });
+      result.total++;
+      keepScroll();
+    };
+    const fillCheck = (el, want, key) => {
+      if (!el || !want) return;
+      _undoSnapshot.push({ el, kind: 'checkbox', checked: el.checked });
+      if (toggleCheckbox(el, true)) {
+        tintField(el);
+        result.filled.push({ el, key });
+        result.total++;
+      }
+      keepScroll();
+    };
+    const fillDuration = async (wrap, entry, key) => {
+      if (!wrap) return;
+      const pick = async (suffix, targets) => {
+        if (!targets.length) return;
+        const dd = wrap.querySelector(`lyte-dropdown[id$="${suffix}"]`) || wrap.querySelector(`rec-dropdown[id$="${suffix}"] lyte-dropdown`);
+        if (await selectLyteDropdown(dd, targets, keepScroll)) {
+          result.filled.push({ el: dd, key });
+          result.total++;
+        }
+      };
+      await pick('_from_month', _monthTargets(entry.start_month));
+      await pick('_from_year', entry.start_year ? [entry.start_year] : []);
+      if (!entry.current) {
+        await pick('_to_month', _monthTargets(entry.end_month));
+        await pick('_to_year', entry.end_year ? [entry.end_year] : []);
+      }
+    };
+
+    for (const tab of tabs) {
+      const headEl = tab.querySelector('h1, h2, h3, h4, [class*="heading" i], [class*="title" i], label');
+      const head = ((headEl && headEl.textContent) || tab.textContent || '').slice(0, 120);
+      let kind = null, entries = [], anchorSel = '';
+      if (/education/i.test(head)) {
+        kind = 'education'; entries = Array.isArray(config.education) ? config.education : [];
+        anchorSel = '[data-zcqa^="rec_Institute_School_"]';
+      } else if (/experience|employment|work/i.test(head)) {
+        kind = 'experience'; entries = Array.isArray(config.experience) ? config.experience : [];
+        anchorSel = '[data-zcqa^="rec_Occupation_Title_"]';
+      }
+      if (!kind || !entries.length) continue;
+
+      // Expand enough entries by clicking "+ Add" / "Add More" inside this tabular section.
+      let count = tab.querySelectorAll(anchorSel).length;
+      while (count < entries.length) {
+        const addBtn = tab.querySelector('button[id^="crc-tabular-add-btn-"]') ||
+          Array.from(tab.querySelectorAll('button')).find(b => /^\+?\s*add(\s+more)?$/i.test((b.textContent || '').trim()));
+        if (!addBtn) break;
+        try { addBtn.click(); } catch (e) { break; }
+        keepScroll();
+        await _wait(180);
+        let next = tab.querySelectorAll(anchorSel).length;
+        if (next <= count) { await _wait(250); next = tab.querySelectorAll(anchorSel).length; }
+        if (next <= count) break;
+        count = next;
+      }
+
+      const n = Math.min(entries.length, count);
+      for (let i = 0; i < n; i++) {
+        const e = entries[i];
+        if (kind === 'education') {
+          fillText(tab.querySelectorAll('[data-zcqa^="rec_Institute_School_"] input')[i], e.school, 'education.school');
+          fillText(tab.querySelectorAll('[data-zcqa^="rec_Major_Department_"] input')[i], e.major, 'education.major');
+          fillText(tab.querySelectorAll('[data-zcqa^="rec_Degree_"] input')[i], e.degree, 'education.degree');
+          fillCheck(tab.querySelectorAll('[data-zcqa^="rec_Currently_pursuing_"] input[type="checkbox"]')[i], !!e.current, 'education.current');
+          await fillDuration(tab.querySelectorAll('[data-zcqa^="rec_Duration_"]')[i], e, 'education.duration');
+        } else {
+          fillText(tab.querySelectorAll('[data-zcqa^="rec_Occupation_Title_"] input')[i], e.title, 'experience.title');
+          fillText(tab.querySelectorAll('[data-zcqa^="rec_Company_"] input')[i], e.company, 'experience.company');
+          fillText(tab.querySelectorAll('[data-zcqa^="rec_Summary_"] textarea')[i], e.summary, 'experience.summary');
+          fillCheck(tab.querySelectorAll('[data-zcqa^="rec_I_currently_work_here_"] input[type="checkbox"]')[i], !!e.current, 'experience.current');
+          await fillDuration(tab.querySelectorAll('[data-zcqa^="rec_Work_Duration_"]')[i], e, 'experience.duration');
+        }
+      }
+    }
+  }
+
   async function runFill(onProgress) {
     const config = await ensureConfig();
     if (!config) return { filled: [], flagged: [], total: 0, error: 'no config' };
@@ -447,9 +588,10 @@
       }
       keepScroll();
       done++; if (onProgress) onProgress(done, fillable.length);
-      await new Promise(res => setTimeout(res, 90));
+      await _wait(90);
       keepScroll();
     }
+    await fillZohoTabularSections(config, result, keepScroll);
     return result;
   }
 
@@ -528,7 +670,7 @@
   }
 
   async function tryMount() {
-    if (_started) return true;                      // already acting in this frame
+    if (!_enabled || _started) return _started;     // off or already acting in this frame
     if (!looksLikeApplication()) return false;      // no fillable form in this frame yet
     const config = await ensureConfig();
     if (!config) return false;
@@ -543,21 +685,43 @@
     return true;
   }
 
+  let _interactBound = false;
+  function bindInteractFallback() {
+    if (_interactBound) return;
+    _interactBound = true;
+    const onInteract = () => {
+      if (!_enabled) return;
+      if (_started) {
+        document.removeEventListener('click', onInteract, true);
+        document.removeEventListener('focusin', onInteract, true);
+        _interactBound = false;
+        return;
+      }
+      clearTimeout(onInteract._t);
+      // Re-check shortly after an Apply / "I'm interested" click renders an SPA form.
+      onInteract._t = setTimeout(() => { if (_enabled && !_started) tryMount(); }, 700);
+    };
+    document.addEventListener('click', onInteract, true);
+    document.addEventListener('focusin', onInteract, true);
+  }
+
   function initStructured() {
     chrome.storage.sync.get([STRUCTURED_TOGGLE_KEY, STRUCTURED_TRIGGER_KEY], (cfg) => {
-      if (!cfg[STRUCTURED_TOGGLE_KEY]) return;     // feature off
+      _enabled = !!cfg[STRUCTURED_TOGGLE_KEY];
+      if (!_enabled) return;                       // feature off
       _trigger = cfg[STRUCTURED_TRIGGER_KEY] === 'auto' ? 'auto' : 'click';
       tryMount();
       if (_host) return;
-      // SPA application forms (Oracle/Workday/Ashby) render after page load, so a
-      // one-shot check finds nothing. Re-check on DOM changes until the button
-      // mounts, then stop. Bounded (60s cap) so it can't observe forever.
+      // SPA application forms (Oracle/Workday/Ashby/Zoho) render after page load,
+      // or after the user clicks Apply on a job description page. Watch DOM changes
+      // for 60s and also re-check on user click/focus so reading a JD for >60s works.
+      bindInteractFallback();
       let done = false;
       const obs = new MutationObserver(() => {
-        if (done) return;
+        if (done || !_enabled) return;
         clearTimeout(obs._t);
         obs._t = setTimeout(async () => {
-          if (done) return;
+          if (done || !_enabled) return;
           if (await tryMount()) { done = true; obs.disconnect(); }
         }, 600);
       });
@@ -575,8 +739,10 @@
     if (area !== 'sync') return;
     if (!changes[STRUCTURED_TOGGLE_KEY] && !changes[STRUCTURED_TRIGGER_KEY]) return;
     chrome.storage.sync.get([STRUCTURED_TOGGLE_KEY, STRUCTURED_TRIGGER_KEY], (cfg) => {
+      _enabled = !!cfg[STRUCTURED_TOGGLE_KEY];
       _trigger = cfg[STRUCTURED_TRIGGER_KEY] === 'auto' ? 'auto' : 'click';
-      if (!cfg[STRUCTURED_TOGGLE_KEY]) { if (_host) { _host.remove(); _host = null; } _els = null; _started = false; return; }
+      if (!_enabled) { if (_host) { _host.remove(); _host = null; } _els = null; _started = false; return; }
+      bindInteractFallback();
       tryMount();
     });
   });

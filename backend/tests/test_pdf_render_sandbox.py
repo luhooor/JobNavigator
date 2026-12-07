@@ -278,8 +278,8 @@ def test_pdf_filename_keeps_a_non_ascii_name(client, test_db, monkeypatch):
     r = client.get(f"/api/resumes/{resume.id}/pdf")
     assert r.status_code == 200
     disposition = r.headers["content-disposition"]
-    assert 'filename="JoseMuller_Base_Resume.pdf"' in disposition
-    assert "filename*=UTF-8''Jos%C3%A9M%C3%BCller_Base_Resume.pdf" in disposition
+    assert 'filename="Jose_Resume.pdf"' in disposition
+    assert "filename*=UTF-8''Jos%C3%A9_Resume.pdf" in disposition
 
 
 # ── cover-letter download filename: the same two-name header as the résumé ──
@@ -323,3 +323,13 @@ def test_cover_letter_pdf_filename_cannot_break_the_header(client, test_db, monk
     assert "\r" not in disposition and "\n" not in disposition
     assert disposition.startswith('attachment; filename="Zoe')
     assert disposition.count('"') == 2   # only the two around the ASCII name
+
+
+@pytest.mark.parametrize("skills_input", [
+    {"Tools & Process": ["Jira", "Agile / Scrum", "TestRail"]},
+    [{"category": "Tools & Process", "items": ["Jira", "Agile / Scrum", "TestRail"]}],
+])
+def test_render_html_joins_list_valued_skills(skills_input):
+    html = rr._render_html({"skills": skills_input}, "inter", "letter")
+    assert "Jira, Agile / Scrum, TestRail" in html
+    assert "['Jira'" not in html

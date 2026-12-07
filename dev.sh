@@ -22,18 +22,34 @@ fi
   echo "  python3.13 -m venv .venv && ./.venv/Scripts/python.exe -m pip install -r backend/requirements.txt"; exit 1; }
 [ -d frontend/node_modules ] || { echo "missing frontend deps — run: (cd frontend && npm install --no-package-lock)"; exit 1; }
 
-# 2. Backend (reloads on .py changes) and frontend (HMR).
-# Ctrl+C stops both; one dying on its own does NOT take the other down — a backend
+# 2. Local Antigravity CLI runner (when `agy` is installed on this machine).
+# Passes the deny list per-call via `agy --settings` (JN_AGY_SESSION_SETTINGS=1)
+# so your personal ~/.gemini/antigravity-cli/settings.json is never overwritten.
+AGY_RUNNER=""
+if command -v agy >/dev/null 2>&1; then
+  export JN_ANTIGRAVITY_RUNNER_URL="${JN_ANTIGRAVITY_RUNNER_URL:-http://127.0.0.1:8001}"
+  JN_RUNNER_PROVIDER=antigravity_cli JN_AGY_SESSION_SETTINGS=1 \
+    "$PY" -m uvicorn backend.cli_runner.server:app --host 127.0.0.1 --port 8001 &
+  AGY_RUNNER=$!
+fi
+
+# 3. Backend and frontend (HMR).
+# Do NOT pass --reload on Windows: uvicorn --reload sets WindowsSelectorEventLoopPolicy,
+# which lacks asyncio.create_subprocess_exec and breaks Playwright (PDF export, scraping).
+# Ctrl+C stops all processes; one dying on its own does NOT take the others down — a backend
 # restart must not leave a live tab with a dead dashboard (the Shell then reads
 # "Backend unreachable" until the page is reloaded).
-"$PY" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload &
+"$PY" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 &
 BACK=$!
 ( cd frontend && npm run dev -- --host 127.0.0.1 --port 5173 ) &
 FRONT=$!
-trap 'kill "$BACK" "$FRONT" 2>/dev/null; wait 2>/dev/null' INT TERM
+trap 'kill "$BACK" "$FRONT" ${AGY_RUNNER:+"$AGY_RUNNER"} 2>/dev/null; wait 2>/dev/null' INT TERM
 
 echo
 echo "  dashboard  http://127.0.0.1:5173   (Vite, proxies /api -> :8000)"
 echo "  API        http://127.0.0.1:8000/health"
+if [ -n "$AGY_RUNNER" ]; then
+  echo "  agy runner http://127.0.0.1:8001/health"
+fi
 echo
-wait "$BACK" "$FRONT"
+wait "$BACK" "$FRONT" ${AGY_RUNNER:+"$AGY_RUNNER"}

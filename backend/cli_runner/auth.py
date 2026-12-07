@@ -5,7 +5,13 @@ from pathlib import Path
 
 
 def token_path():
-    return Path(os.getenv("JN_RUNNER_TOKEN_FILE", "/run/jobnavigator-runner/token"))
+    env = os.getenv("JN_RUNNER_TOKEN_FILE")
+    if env:
+        return Path(env)
+    if os.name == "nt":
+        import tempfile
+        return Path(tempfile.gettempdir()) / "jobnavigator-runner" / "token"
+    return Path("/run/jobnavigator-runner/token")
 
 
 def read_token():

@@ -39,3 +39,49 @@ def test_decline_flag_follows_persona_checkbox(api_client, test_db):
     p.demographics = {"gender": "male", "decline_demographics": True}
     test_db.commit()
     assert api_client.get("/api/autofill/config").json()["decline_self_id"] is True
+
+
+def test_config_projects_experience_and_education(api_client, test_db):
+    _seed(test_db)
+    p = test_db.query(Persona).filter(Persona.id == 1).first()
+    p.resume_content = {
+        "experience": [
+            {
+                "company": "Acme Corp",
+                "title": "QA Engineer",
+                "location": "Remote",
+                "date": "Jan 2022 – Present",
+                "description": "Owned automated testing.",
+                "bullets": ["Built Playwright suite", "Cut regressions by 40%"],
+            },
+        ],
+        "education": [
+            {
+                "school": "State University",
+                "degree": "B.S. in Computer Science",
+                "years": "2016 - 2020",
+            },
+        ],
+    }
+    test_db.commit()
+
+    data = api_client.get("/api/autofill/config").json()
+    assert len(data["experience"]) == 1
+    exp = data["experience"][0]
+    assert exp["company"] == "Acme Corp"
+    assert exp["title"] == "QA Engineer"
+    assert exp["start_month"] == "January"
+    assert exp["start_year"] == "2022"
+    assert exp["current"] is True
+    assert exp["end_year"] == ""
+    assert "Owned automated testing." in exp["summary"]
+    assert "- Built Playwright suite" in exp["summary"]
+
+    assert len(data["education"]) == 1
+    edu = data["education"][0]
+    assert edu["school"] == "State University"
+    assert edu["degree"] == "B.S."
+    assert edu["major"] == "Computer Science"
+    assert edu["start_year"] == "2016"
+    assert edu["end_year"] == "2020"
+    assert edu["current"] is False

@@ -13,6 +13,10 @@
       "128": "icons/icon128.png"
     }
   },
+  "options_ui": {
+    "page": "popup.html",
+    "open_in_tab": true
+  },
   "background": {
     "service_worker": "background.js"
   },
@@ -22,6 +26,14 @@
         "https://www.linkedin.com/jobs/collections/*"
       ],
       "js": ["content_linkedin.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.gulftalent.com/*",
+        "https://gulftalent.com/*"
+      ],
+      "js": ["content_gulftalent.js"],
       "run_at": "document_idle"
     },
     {

@@ -264,6 +264,98 @@ def _json_setting(db, key, default):
         return default
 
 
+import re as _re
+
+_MONTH_NAMES = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+_MONTH_MAP = {
+    **{m.lower(): m for m in _MONTH_NAMES},
+    **{m[:3].lower(): m for m in _MONTH_NAMES},
+    "sept": "September",
+}
+_DATE_TOKEN_RE = _re.compile(
+    r"(?P<mon>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"\.?\s*(?P<yr>(?:19|20)\d{2})"
+    r"|(?P<mnum>0?[1-9]|1[0-2])[/\-](?P<yr2>(?:19|20)\d{2})"
+    r"|(?P<yr_only>(?:19|20)\d{2})",
+    _re.IGNORECASE,
+)
+
+
+def _parse_date_range(raw: str) -> dict:
+    """Best-effort parse of a résumé date range like 'Jan 2022 – Present' or '2015 – 2019'."""
+    text = (raw or "").strip()
+    out = {"start_month": "", "start_year": "", "end_month": "", "end_year": "", "current": False}
+    if not text:
+        return out
+    current = bool(_re.search(r"\b(present|current|now|ongoing)\b", text, _re.IGNORECASE))
+    matches = list(_DATE_TOKEN_RE.finditer(text))
+
+    def _extract(m):
+        if m.group("mon"):
+            return _MONTH_MAP.get(m.group("mon").lower(), ""), m.group("yr")
+        if m.group("mnum"):
+            idx = int(m.group("mnum")) - 1
+            return _MONTH_NAMES[idx], m.group("yr2")
+        return "", m.group("yr_only")
+
+    if matches:
+        out["start_month"], out["start_year"] = _extract(matches[0])
+    if len(matches) >= 2 and not current:
+        out["end_month"], out["end_year"] = _extract(matches[1])
+    out["current"] = current
+    return out
+
+
+def _project_experience(items) -> list[dict]:
+    out = []
+    for e in (items or []):
+        if not isinstance(e, dict):
+            continue
+        desc = (e.get("description") or "").strip()
+        bullets = [str(b).strip() for b in (e.get("bullets") or []) if str(b).strip()]
+        summary_parts = ([desc] if desc else []) + [f"- {b}" for b in bullets]
+        entry = {
+            "company": (e.get("company") or "").strip(),
+            "title": (e.get("title") or "").strip(),
+            "location": (e.get("location") or "").strip(),
+            "date": (e.get("date") or "").strip(),
+            "summary": "\n".join(summary_parts),
+            **_parse_date_range(e.get("date") or ""),
+        }
+        if entry["company"] or entry["title"]:
+            out.append(entry)
+    return out
+
+
+def _project_education(items) -> list[dict]:
+    out = []
+    for e in (items or []):
+        if not isinstance(e, dict):
+            continue
+        degree = (e.get("degree") or "").strip()
+        major = (e.get("major") or e.get("field") or "").strip()
+        if not major and " in " in degree:
+            deg_part, maj_part = degree.split(" in ", 1)
+            if deg_part.strip() and maj_part.strip():
+                degree, major = deg_part.strip(), maj_part.strip()
+        years = (e.get("years") or e.get("date") or "").strip()
+        entry = {
+            "school": (e.get("school") or "").strip(),
+            "degree": degree,
+            "major": major,
+            "location": (e.get("location") or "").strip(),
+            "years": years,
+            **_parse_date_range(years),
+        }
+        if entry["school"] or entry["degree"]:
+            out.append(entry)
+    return out
+
+
 @router.get("/config")
 def autofill_config():
     """Serve everything the extension needs to fill structured fields: the projected fixed answers, matching dictionaries, and the schema."""
@@ -277,6 +369,7 @@ def autofill_config():
             "compensation": (p.compensation if p else None) or {},
             "preferences": (p.preferences if p else None) or {},
         }
+        rc = (p.resume_content if p else None) or {}
         return {
             "answers": project_answers(persona),
             "field_patterns": _json_setting(db, "autofill_field_patterns", {}),
@@ -285,6 +378,8 @@ def autofill_config():
             # Mirrors the Persona's "prefer not to answer" checkbox so the extension
             # can decline questions the Persona has no field for at all.
             "decline_self_id": bool((persona.get("demographics") or {}).get("decline_demographics")),
+            "experience": _project_experience(rc.get("experience")),
+            "education": _project_education(rc.get("education")),
         }
     finally:
         db.close()
